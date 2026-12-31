@@ -1,0 +1,17 @@
+GStreamer 1.26.2
+hh.mpd 1.0 marker errors 0 span 3.96 EOS 100 frames, gap ms at 50/51 [40] max 52
+hh.mpd 1.5 marker errors 0 span 2.64 EOS 100 frames, gap ms at 50/51 [27] max 52
+hh.m3u8 1.0 marker errors 0 span 2.022 EOS 100 frames, gap ms at 50/51 [0] max 43
+hh.m3u8 1.5 marker errors 0 span None EOS 0 frames, gap ms at 50/51 [] max None
+aa.mpd 1.0 marker errors 0 span 3.96 EOS 100 frames, gap ms at 50/51 [39] max 47
+aa.mpd 1.5 marker errors 0 span 2.64 EOS 100 frames, gap ms at 50/51 [27] max 35
+aa.m3u8 1.0 marker errors 0 span 2.02 EOS 100 frames, gap ms at 50/51 [1] max 45
+aa.m3u8 1.5 marker errors 0 span None EOS 0 frames, gap ms at 50/51 [] max None
+ah.mpd 1.0 marker errors 0 span 3.96 EOS 100 frames, gap ms at 50/51 [40] max 55
+ah.mpd 1.5 marker errors 0 span 2.64 EOS 100 frames, gap ms at 50/51 [27] max 35
+ah.m3u8 1.0 marker errors 0 span None gst-stream-error-quark: Internal data stream error. (1) 0 frames, gap ms at 50/51 [] max None
+ah.m3u8 1.5 preroll/seek failed
+ha.mpd 1.0 marker errors 0 span 3.958 EOS 100 frames, gap ms at 50/51 [40] max 56
+ha.mpd 1.5 marker errors 0 span 2.64 EOS 100 frames, gap ms at 50/51 [27] max 30
+ha.m3u8 1.0 marker errors 0 span None gst-stream-error-quark: Internal data stream error. (1) 0 frames, gap ms at 50/51 [] max None
+ha.m3u8 1.5 preroll/seek failed
