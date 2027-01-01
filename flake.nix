@@ -16,6 +16,10 @@
         gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
       ];
     in {
+      devShells.x86_64-linux.kick = pkgs.mkShell {
+        packages = with pkgs; [ firefox python3 ruff ];
+      };
+
       devShells.x86_64-linux.ci = pkgs.mkShell {
         packages = workspaceTools ++ [ pkgs.python3 ];
       };

@@ -183,3 +183,40 @@ switch. This is consistent with a player timer. The trace cannot establish
 whether the server would authorize a later 1080p request. The popup click
 and screen presentation times are unknown. The later 480p switch has no
 confirmed cause. Disabling browser caching still allows player buffering.
+
+The viewer confirmed both downgrades were automatic. Their timing alone
+cannot identify the reason for the second change.
+
+### Public playback in headless Firefox
+
+```sh
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick_browser.py xqc anythingelse
+```
+
+Use current live and offline channel slugs. This opens public pages in a
+temporary signed-out profile with Firefox's built-in Marionette interface.
+The browser loads the ordinary web player. The probe requests muted playback
+if paused on a matched stream and reports aggregate observations. It never
+selects a trial or quality. A navigation can take longer than the observation
+loop, whose times start after Firefox acknowledges navigation.
+
+On January 1, 2027 at 01:49 UTC the default Python client received HTTP 403
+with Cloudflare error 1010 on the xQc page. In the browser captures, the
+numeric channel livestream ID differed from the UUID used for playback.
+The embedded livestream's vod_id matched the web livestream metadata ID
+and playback path across three xQc page loads. Check the relationship on
+more channels before relying on it.
+
+The probe compares UUIDs locally and reports whether any embedded vod_id
+matches a playback request. A null livestream in page state is an offline
+hint. Verify it alongside playback activity. A video element alone appeared
+on both channels. Frame counts include dropped frames and cannot establish
+smoothness. A browser playback result does not establish whether a separate
+daemon HTTP client can refresh or retrieve media.
+
+At 01:54 UTC on January 1, 2027 the pinned Firefox 162.0.2 run showed
+HTTP 200 metadata and playback, a matching UUID and 579 frames at 720p for
+xqc. The anythingelse control showed metadata 200, a null livestream, no
+playback entry and zero frames. In another run the frame count rose from
+545 to 3,189 at 720p while the Resource Timing list lacked the playback
+request. An absent entry cannot establish a failed request or offline state.
