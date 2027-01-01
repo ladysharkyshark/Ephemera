@@ -64,10 +64,56 @@ fn range(start_us: i64, end_us: i64) -> ChatQuery {
         start_us,
         end_us,
         limit: None,
+        before: None,
         after_us: None,
         after_sequence: None,
         through_sequence: None,
     }
+}
+
+#[test]
+fn preceding_events_are_bounded_and_only_on_the_first_page() -> Result<()> {
+    let dir = tempdir()?;
+    let id = recording().broadcast;
+    let _journal = Journal::create(dir.path(), recording())?;
+    let mut writer = ChatWriter::open(dir.path(), &id)?;
+    writer.apply(vec![
+        ChatUpdate::Connected(1_000),
+        batch(
+            1_050,
+            vec![
+                message("a", 1_010, "first"),
+                message("b", 1_010, "second"),
+                message("c", 1_010, "third"),
+                message("d", 1_030, "at the seek"),
+                message("e", 1_030, "same time"),
+                deletion("b"),
+            ],
+        ),
+    ])?;
+    let mut query = range(30, 40);
+    query.before = Some(2);
+    query.limit = Some(3);
+    let page = chat_history(dir.path(), &id, &query)?;
+    let sequences = |rows: &[ephemera_api::chat::ChatEntry]| {
+        rows.iter().map(|e| e.sequence).collect::<Vec<_>>()
+    };
+    assert_eq!(sequences(&page.entries), [2, 3, 4]);
+    assert_eq!(page.entries[0].deleted_at_us, Some(50));
+    let next = page.next.unwrap();
+    query.after_us = Some(next.after_us);
+    query.after_sequence = Some(next.after_sequence);
+    query.through_sequence = Some(next.through_sequence);
+    assert_eq!(
+        sequences(&chat_history(dir.path(), &id, &query)?.entries),
+        [5]
+    );
+    let mut quiet = range(1_000_000, 2_000_000);
+    quiet.before = Some(10);
+    assert_eq!(chat_history(dir.path(), &id, &quiet)?.entries.len(), 6);
+    quiet.limit = Some(10);
+    assert!(!quiet.valid());
+    Ok(())
 }
 
 #[test]

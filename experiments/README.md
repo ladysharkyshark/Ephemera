@@ -196,3 +196,30 @@ creates tracks. This allowed playback to keep advancing through the
 transition. The measurements sample frames at the compositor and verify
 the audio filter was active. [Physical display and audio validation](https://github.com/ladysharkyshark/Ephemera/issues/12)
 remains separate.
+
+## Synchronized chat (#10)
+
+The [Wayland checks](#wayland-desktop-9) above also exercise chat replay.
+A [local fixture](../crates/daemon/src/playback/tests.rs) writes timestamped
+messages and a deletion through the chat writer. Chat capture begins one
+second after the first video frame. The test samples sender colors and
+numbered video frames in the same compositor output.
+
+At the four-second seek, two messages should be visible. Holding the
+picture for 1.4 seconds must leave both intact. The deletion belongs at
+4.5 seconds and the next sender arrives at 5.25 seconds. The test shifts
+the delay in both directions, switches between greying and hiding deleted
+text, closes and reopens the panel, then checks the conversation against
+the picture at 1.5×, near live and on rewind.
+
+Run the clock and journal cases independently with the following commands.
+
+```sh
+nix develop --quiet --no-update-lock-file .#ci --command cargo test --quiet --locked -p ephemera-desktop chat
+nix develop --quiet --no-update-lock-file .#ci --command cargo test --quiet --locked -p ephemerad --test chat
+```
+
+The clock fixture crosses seven seconds of permanent loss and an unresolved
+four-second hole. Neither can contribute messages to the next frame, even
+with a delay adjustment. Additional cases cover tied event timestamps,
+stale requests, a room clear and reopening older watch state.

@@ -1,7 +1,7 @@
 //! The archive owns broadcast time. Each session chooses its own playback
 //! clock, and each gap-free MPD starts at zero again.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use ephemera_api::playback::PlaybackSession;
 
@@ -73,6 +73,35 @@ impl Position {
         }
     }
 
+    /// Only reveal messages whose original and adjusted timestamps belong
+    /// to the continuous stretch of video containing the presented frame.
+    /// A change of rendition or timestamp epoch alone doesn't lose chat.
+    pub fn chat(&self, session: &PlaybackSession, delay_us: i64) -> Range<i64> {
+        let ranges = &session.detail.ranges;
+        let i = ranges.partition_point(|r| r.broadcast_us.end <= self.broadcast_us);
+        let Some(current) = ranges
+            .get(i)
+            .filter(|r| r.broadcast_us.contains(&self.broadcast_us))
+        else {
+            return 0..0;
+        };
+        let mut clip = current.broadcast_us.clone();
+        for r in ranges[..i].iter().rev() {
+            if r.broadcast_us.end != clip.start {
+                break;
+            }
+            clip.start = r.broadcast_us.start;
+        }
+        let through = self.broadcast_us.saturating_sub(delay_us).saturating_add(1);
+        for r in &ranges[i + 1..] {
+            if through <= clip.end || r.broadcast_us.start != clip.end {
+                break;
+            }
+            clip.end = r.broadcast_us.end;
+        }
+        clip.start.max(clip.start.saturating_sub(delay_us))..through.min(clip.end)
+    }
+
     pub fn behind(&self, session: &PlaybackSession) -> i64 {
         session.windows.last().unwrap().playback_us.end - self.playback_us
     }
@@ -96,13 +125,13 @@ pub fn time(us: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ephemera_api::playback::{
         PlayableRange, PlaybackWindow, RecordingDetail, RecordingSummary,
     };
 
-    fn session() -> PlaybackSession {
+    pub(crate) fn session() -> PlaybackSession {
         // The first 30s weren't captured. A permanent 7s loss is compressed,
         // a 4s gap still awaiting backfill separates the two MPDs.
         let ranges = [(30, 0, 20, 0), (57, 20, 10, 7), (71, 34, 25, 0)]

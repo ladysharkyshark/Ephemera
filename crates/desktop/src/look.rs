@@ -106,6 +106,7 @@ pub enum Icon {
     Mark,
     Recordings,
     Channels,
+    Chat,
     Add,
     Back,
     Play,
@@ -130,6 +131,7 @@ pub fn icon(symbol: Icon, size: f32, ink: Color) -> Element<'static> {
         Channels => {
             "M9 12a3 3 0 1 1 6 0 3 3 0 1 1-6 0M6.9 7a7 7 0 0 0 0 10M17.1 7a7 7 0 0 1 0 10M4 4a11.3 11.3 0 0 0 0 16M20 4a11.3 11.3 0 0 1 0 16"
         }
+        Chat => "M4 4h16v13H9l-5 4zM8 9h8M8 13h5",
         Add => "M12 5v14M5 12h14",
         Back => "M20 12H4m7-7-7 7 7 7",
         Play => "M6 4v16l13-8z",

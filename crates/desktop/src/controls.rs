@@ -11,12 +11,22 @@ use iced::{
 
 use crate::{Message, clock, look::*, watch::Watch};
 
+const CHAT_WIDTH: f32 = 320.;
+
 impl Watch {
     pub fn view(&self, history_error: bool) -> Element<'_> {
-        responsive(move |size| self.player_view(history_error, size.width < 965.)).into()
+        responsive(move |size| {
+            let controls_width = if self.fullscreen && self.chat_open() {
+                size.width - CHAT_WIDTH
+            } else {
+                size.width
+            };
+            self.player_view(history_error, controls_width)
+        })
+        .into()
     }
 
-    fn player_view(&self, history_error: bool, compact: bool) -> Element<'_> {
+    fn player_view(&self, history_error: bool, controls_width: f32) -> Element<'_> {
         let title = self.row.channel.as_ref().unwrap_or(&self.row.broadcast_id);
         let top = row![
             action("Back", Icon::Back, SOFT)
@@ -24,9 +34,22 @@ impl Watch {
                 .on_press(Message::Back),
             text(title).size(21).font(BOLD),
             space::horizontal(),
-            text(crate::view::date(self.row.platform_start_utc_us))
-                .size(14)
-                .color(SOFT)
+            (controls_width >= 620.).then(|| text(crate::view::date(
+                self.row.platform_start_utc_us
+            ))
+            .size(14)
+            .color(SOFT)),
+            self.media.is_some().then(|| action(
+                "Chat",
+                Icon::Chat,
+                if self.chat_open() { ACCENT } else { INK }
+            )
+            .style(if self.chat_open() {
+                selected
+            } else {
+                secondary
+            })
+            .on_press(Message::ToggleChat))
         ]
         .align_y(Center)
         .spacing(14);
@@ -127,7 +150,10 @@ impl Watch {
         ]
         .padding(18)
         .align_y(iced::Bottom);
-        let controls = self.controls(compact);
+        let controls = self.controls(controls_width);
+        let chat = self
+            .chat_open()
+            .then(|| self.chat_panel(CHAT_WIDTH, state == State::Loading));
         if self.fullscreen {
             if show {
                 layers = layers.push(column![
@@ -137,26 +163,30 @@ impl Watch {
                     opaque(controls)
                 ]);
             }
-            return mouse_area(
+            let stage = mouse_area(
                 container(layers)
                     .center(Fill)
                     .style(|_| container::background(Color::BLACK)),
             )
-            .on_move(|_| Message::Moved)
-            .into();
+            .on_move(|_| Message::Moved);
+            return row![stage, chat].height(Fill).into();
         }
-        layers = layers.push(column![space::vertical(), above]);
         let stage = container(layers)
             .center(Fill)
             .style(|_| container::background(Color::BLACK));
-        container(column![top, stage, controls])
+        let middle = stack![
+            row![stage, chat].height(Fill),
+            column![space::vertical(), above]
+        ];
+        container(column![top, middle, controls])
             .width(Fill)
             .height(Fill)
             .style(|_| container::background(BASE).color(INK))
             .into()
     }
 
-    fn controls(&self, compact: bool) -> Element<'_> {
+    fn controls(&self, width: f32) -> Element<'_> {
+        let compact = width < 965.;
         let m = self.media.as_ref().unwrap();
         let total = m.session.windows.last().unwrap().playback_us.end;
         let now = self.seek_preview.unwrap_or(m.position.playback_us);
@@ -182,7 +212,7 @@ impl Watch {
             .padding(10)
             .style(primary)
             .on_press(Message::Toggle);
-        let mut buttons = row![playing, start, time]
+        let mut buttons = row![playing, start, (width >= 540.).then_some(time)]
             .spacing(if compact { 5 } else { 12 })
             .align_y(Center);
         if self.row.growing {
@@ -235,7 +265,11 @@ impl Watch {
         .step(0.01)
         .style(scrub)
         .width(if compact { 66 } else { 92 });
-        let buttons = buttons.push(mute).push(volume).push(rate).push(full);
+        let buttons = buttons
+            .push(mute)
+            .push((width >= 540.).then_some(volume))
+            .push(rate)
+            .push(full);
         let mut bar = column![seek, buttons].spacing(8);
         if let Some(next) = m.session.windows.get(m.position.window + 1) {
             let start = next.playback_us.start;

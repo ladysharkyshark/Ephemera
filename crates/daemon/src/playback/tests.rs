@@ -2,6 +2,7 @@
 //! capture worker, journal, HTTP server, FFmpeg and client all run for real.
 
 use std::process::Stdio;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use axum::{
@@ -13,8 +14,8 @@ use ephemera_api::{
     Subscription, SubscriptionError, SubscriptionStatus, playback::PlaybackSession,
 };
 use ephemerad::recording::{
-    AudioTrack, BroadcastId, Fragment, FragmentId, Interval, Journal, Quality, Recording, Recovery,
-    Source, SourceFragment, Video, source_snapshot,
+    AudioTrack, BroadcastId, ChatUpdate, ChatWriter, Fragment, FragmentId, Interval, Journal,
+    ObservedEvent, Quality, Recording, Recovery, Source, SourceFragment, Video, source_snapshot,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -36,6 +37,8 @@ use super::{Playback, Seek, dash::Presentation};
 struct Feed {
     port: watch::Receiver<u16>,
     client: Client,
+    directory: std::path::PathBuf,
+    chat: Arc<Once>,
 }
 
 impl subscriptions::Feed for Feed {
@@ -59,6 +62,48 @@ impl subscriptions::Feed for Feed {
     }
 
     async fn check_media(&self, live: &Broadcast) -> Result<Option<Selection>, SubscriptionError> {
+        self.chat.call_once(|| {
+            let id = BroadcastId {
+                platform: "kick".into(),
+                id: live.id.clone(),
+            };
+            let mut writer = ChatWriter::open(&self.directory, &id).unwrap();
+            // The video fixture begins 30 seconds into the broadcast. Give
+            // each sender a distinct color observable in the Wayland output.
+            let start = live.start_utc_us.unwrap() + 30 * SECOND;
+            let message = |ms: i64, name: &str, color: &str, content: &str| ObservedEvent {
+                platform_utc_us: Some(start + ms * 1000),
+                event: serde_json::from_value(json!({
+                    "event": "message", "id": name, "message_type": "message",
+                    "author": { "id": ms, "username": name, "color": color,
+                                "badges": [], "badges_v2": [] },
+                    "content": content, "emotes": []
+                }))
+                .unwrap(),
+            };
+            writer
+                .apply(vec![
+                    ChatUpdate::Connected(start + SECOND),
+                    ChatUpdate::Batch {
+                        received_utc_us: start + 8 * SECOND,
+                        from_history: false,
+                        events: vec![
+                            message(1250, "Neptune", "#49efff", "Made it just in time!"),
+                            message(3750, "Solstice", "#ffe600", "Was that the same run?"),
+                            ObservedEvent {
+                                platform_utc_us: Some(start + 4500 * 1000),
+                                event: serde_json::from_value(
+                                    json!({"event":"delete","message_id":"Solstice"}),
+                                )
+                                .unwrap(),
+                            },
+                            message(5250, "Orchid", "#ff77ee", "Check out the replay"),
+                            message(7500, "Juniper", "#adff44", "That was close!"),
+                        ],
+                    },
+                ])
+                .unwrap();
+        });
         live.check_media(&self.client)
             .await
             .map(Some)
@@ -74,6 +119,8 @@ async fn growing_source_dvr() {
     let feed = Feed {
         port,
         client: Client::builder().no_proxy().build().unwrap(),
+        directory: dir.path().join("kick/fixture"),
+        chat: Arc::new(Once::new()),
     };
     let (app, manage) = subscriptions::open(dir.path().to_owned(), feed, stopped).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

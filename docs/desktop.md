@@ -54,6 +54,7 @@ adjust it one step at a time.
 | `[` / `]` or `-` / `+` | Decrease or increase the preferred rate by 0.05× |
 | 1 / 2 | Choose 1× or 2× |
 | M | Toggle mute |
+| C | Show or hide chat replay |
 | Up / Down | Adjust volume when the pointer is away from the sliders |
 | F or F11 | Toggle fullscreen |
 | Escape | Close the speed menu, leave fullscreen or go back |
@@ -67,9 +68,32 @@ immediately. Rewind outside the four-second zone to use the preferred rate
 again. The override only applies to the newest window of a growing recording.
 The player uses GStreamer's `scaletempo` filter to preserve pitch.
 
+## Chat replay
+
+When a recording has chat, the panel opens beside the video. Use **Chat**
+or **C** to toggle it, including in fullscreen. The panel shows up to 40
+recent messages. A seek loads preceding messages and reads ahead. New
+lines follow the video position through pauses, buffering, catch-up and
+rewinds. Messages from missing footage stay out of replay.
+
+- **Chat delay** moves messages in half-second steps, up to a minute in
+  either direction. Click **+** beside the delay if reactions appear too
+  soon or **−** if they appear too late. Click the value to reset it to zero.
+- **Grey** keeps the original text and marks it as deleted when playback
+  reaches the deletion. **Hide** removes it from view at that point.
+  Rewind before the deletion to see the original again. A room clear
+  applies the same rule to earlier messages.
+- A notice indicates a late start or an interruption in chat capture.
+  Recovered messages can still appear in those intervals. If chat is
+  unavailable, video playback continues independently.
+
+The panel displays archived emotes by name. The desktop reads the
+[chat archive](chat.md) from the daemon and never connects to Kick.
+
 ## Resume and recovery
 
-The viewer stores the broadcast offset, preferred speed and completion flag
+The viewer stores the broadcast offset, preferred speed, completion flag,
+chat visibility, delay and deletion preference
 in `$XDG_STATE_HOME/ephemera/watch.json`, falling back to
 `~/.local/state/ephemera/watch.json`. Entries are separate for each server
 origin and broadcast. A broadcast offset stays meaningful when earlier
@@ -93,5 +117,4 @@ follow Curiosa's desktop app. The shell builds its patched Wayland sink
 for surface clipping and reliable shutdown.
 
 This client plays source video and the default audio mix. The daemon
-already stores chat and other available audio mixes. Synchronized chat
-display is tracked in [#10](https://github.com/ladysharkyshark/Ephemera/issues/10).
+also stores other available audio mixes.

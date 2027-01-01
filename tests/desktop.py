@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 WIDTH, HEIGHT = 1160, 760
+VIDEO_WIDTH = WIDTH - 320
 ITEM = "/subscriptions/kick/example"
 RECORDING = "/recordings/kick/fixture"
 
@@ -129,14 +130,37 @@ def run(binary, base, api, start_growth, fps):
             # The accent background of a primary action.
             wait(lambda: color(name, x, y) > 210, name)
 
-        def frame():
+        def frame(pixels=None, video_width=VIDEO_WIDTH):
             # Sample the ten luma blocks away from the controls and cursor.
-            pixels = picture("video")
+            if pixels is None:
+                pixels = picture("video")
             row = 200 * WIDTH
             return sum(
-                (pixels[3 * (row + (2 * i + 1) * WIDTH // 20)] > 128) << i
+                (pixels[3 * (row + (2 * i + 1) * video_width // 20)] > 128) << i
                 for i in range(10)
             )
+
+        def chat(pixels):
+            # Read the actual sender glyphs beside the numbered frame.
+            # Exclude the panel header and the controls below the messages.
+            area = b"".join(
+                pixels[3 * (y * WIDTH + VIDEO_WIDTH) : 3 * (y + 1) * WIDTH]
+                for y in range(120, 565)
+            )
+            return {
+                name
+                for name, rgb in [
+                    ("Neptune", "49efff"),
+                    ("Solstice", "ffe600"),
+                    ("Orchid", "ff77ee"),
+                    ("Juniper", "adff44"),
+                    ("deleted", "a5bebb"),
+                ]
+                if area.count(bytes.fromhex(rgb)) > 10
+            }
+
+        def expect_chat(name, *senders):
+            wait(lambda: chat(picture(name)) == set(senders), name)
 
         def progress():
             path = root / "ephemera/watch.json"
@@ -149,9 +173,24 @@ def run(binary, base, api, start_growth, fps):
             # pipeline that changes the UI to 1x and then stalls at live.
             def sample(target):
                 before = time.monotonic()
-                number = frame()
+                pixels = picture("playing")
+                number = frame(pixels)
                 if number >= fps * target:
-                    return number, (before + time.monotonic()) / 2
+                    timestamp = (before + time.monotonic()) / 2
+                    seconds = number / fps
+                    visible = chat(pixels)
+                    # Allow for the time between a position sample and the
+                    # next compositor frame. No future chat on a rewind.
+                    for sender, at in [
+                        ("Neptune", 1.25),
+                        ("Orchid", 5.25),
+                        ("Juniper", 7.5),
+                    ]:
+                        if seconds < at - 0.2:
+                            assert sender not in visible, (seconds, visible)
+                        elif seconds > at + 0.5:
+                            assert sender in visible, (seconds, visible)
+                    return number, timestamp
 
             first, begin = wait(lambda: sample(start), f"frame at {start}s")
             last, finish = wait(lambda: sample(end), f"frame at {end}s")
@@ -214,6 +253,29 @@ def run(binary, base, api, start_growth, fps):
             # rate and a preset with the mouse.
             click(393, 688)
             wait(lambda: abs(frame() - 4 * fps) <= 1, "paused seek")
+            expect_chat("chat-seek", "Neptune", "Solstice")
+            # The deletion at 4.5 s and a message at 5.25 s stay in
+            # the future for as long as the picture is paused at 4 s.
+            time.sleep(1.4)
+            assert chat(picture("chat-paused")) == {"Neptune", "Solstice"}
+            click(1131, 598)
+            expect_chat("chat-delayed", "Neptune")
+            click(1070, 598)
+            expect_chat("chat-reset", "Neptune", "Solstice")
+            click(1014, 598)
+            wait(lambda: progress()["chat"]["delay_ms"] == -500, "early chat")
+            click(1014, 598)
+            wait(lambda: progress()["chat"]["delay_ms"] == -1000, "one second early")
+            expect_chat("chat-grey", "Neptune", "deleted")
+            click(1122, 637)
+            expect_chat("chat-hidden", "Neptune")
+            click(1065, 637)
+            click(1070, 598)
+            expect_chat("chat-restored", "Neptune", "Solstice")
+            key("c")
+            wait(lambda: abs(frame(video_width=WIDTH) - 4 * fps) <= 1, "hide chat")
+            click(1096, 30)
+            expect_chat("chat-reopened", "Neptune", "Solstice")
             click(1062, 725)
             wait(lambda: color("speed", 1111, 540) > 40, "speed menu")
             click(930, 540)
@@ -290,7 +352,7 @@ def run(binary, base, api, start_growth, fps):
             wait(lambda: frame() >= 12 * fps, "new media")
             wait(lambda: api(ITEM)["status"] == "offline", "completed recording", 20)
             wait(lambda: progress().get("finished"), "end of recording")
-            assert frame() == 14 * fps - 1
+            wait(lambda: frame() == 14 * fps - 1, "final frame", 2)
             key("Escape")
             button("finished", 1096, 290)
             click(1061, 304)

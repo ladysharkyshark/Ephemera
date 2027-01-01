@@ -1,4 +1,5 @@
 mod buffering;
+mod chat;
 mod client;
 mod clock;
 mod controls;
@@ -10,6 +11,7 @@ mod watch;
 use curiosa_video::{Event, State};
 use ephemera_api::{
     Subscription as Channel,
+    chat::ChatPage,
     playback::{PlaybackSession, RecordingSummary},
 };
 use iced::{Color, Subscription, Task, Theme, keyboard, theme, window};
@@ -98,6 +100,10 @@ enum Message {
     Opened(u64, Target, Reply<Arc<PlaybackSession>>),
     Poll,
     Refreshed(u64, Reply<Arc<PlaybackSession>>),
+    ChatReady(u64, u64, i64, Reply<Arc<ChatPage>>),
+    ToggleChat,
+    ChatDelay(i32),
+    HideDeleted(bool),
     Video((u64, Event)),
     Tick,
     Toggle,
@@ -190,7 +196,10 @@ impl App {
         if let Some(w) = &self.watch {
             if let Some(m) = &w.media {
                 subs.push(m.video.events().with(self.generation).map(Message::Video));
-                subs.push(iced::time::every(Duration::from_millis(150)).map(|_| Message::Tick));
+                let interval = if w.chat_open() { 50 } else { 150 };
+                subs.push(
+                    iced::time::every(Duration::from_millis(interval)).map(|_| Message::Tick),
+                );
                 if m.session.detail.recording.growing {
                     subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Poll));
                 }
@@ -241,7 +250,10 @@ impl App {
 
     fn release(&mut self) -> Task<Message> {
         self.generation += 1;
-        if let Some(media) = self.watch.as_mut().and_then(|w| w.media.take()) {
+        if let Some(w) = &mut self.watch
+            && let Some(media) = w.media.take()
+        {
+            w.chat.reset();
             return Task::future(self.server.clone().release(media.session.id.clone())).discard();
         }
         Task::none()
@@ -395,6 +407,7 @@ impl App {
             Key::Named(Named::ArrowUp) => Volume((w.volume + 0.05).min(1.)),
             Key::Named(Named::ArrowDown) => Volume((w.volume - 0.05).max(0.)),
             Key::Character("m") => Mute,
+            Key::Character("c") => ToggleChat,
             Key::Character("f") | Key::Named(Named::F11) => Fullscreen,
             Key::Character("1") => Rate(1.),
             Key::Character("2") => Rate(2.),
@@ -410,10 +423,30 @@ impl App {
         let Some(w) = &mut self.watch else {
             return Task::none();
         };
-        if !matches!(message, Video(_) | Tick | Poll | Refreshed(..)) {
+        if !matches!(
+            message,
+            Video(_) | Tick | Poll | Refreshed(..) | ChatReady(..)
+        ) {
             w.moved = Instant::now();
         }
         match message {
+            ChatReady(generation, ticket, start, result) if generation == self.generation => {
+                w.chat.receive(ticket, start, result, &w.row);
+            }
+            ToggleChat if w.media.is_some() => {
+                w.progress.chat.visible = Some(!w.chat_open());
+                w.chat.reset();
+                self.save();
+            }
+            HideDeleted(hide) => {
+                w.progress.chat.hide_deleted = hide;
+                self.save();
+            }
+            ChatDelay(ms) => {
+                w.progress.chat.delay_ms = ms.clamp(-chat::MAX_DELAY_MS, chat::MAX_DELAY_MS);
+                w.chat.reset();
+                self.save();
+            }
             Poll => {
                 if let Some(m) = &w.media
                     && !w.refreshing
@@ -482,9 +515,11 @@ impl App {
                     self.save();
                     return self.release();
                 }
+                let chat = w.poll_chat(&self.server, self.generation);
                 if w.paused.is_none() && w.saved.elapsed() >= Duration::from_secs(5) {
                     self.save()
                 }
+                return chat;
             }
             Fullscreen => {
                 w.fullscreen = !w.fullscreen;
