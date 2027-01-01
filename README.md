@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The daemon validates its storage directory, serves a health check and includes a [Kick discovery probe](docs/kick.md). Its [recording journal and timeline](docs/recording.md) are ready for integration with capture. Automatic recording and the Wayland player are planned. See the [design](PLAN.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), checks the highest available live rendition and opens a [recording journal](docs/recording.md) for each broadcast. Saving media fragments and the Wayland player are still planned. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 
@@ -17,6 +17,8 @@ In server mode the daemon takes one TOML file. Set `archive_dir` to a writable d
 
 The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](http://127.0.0.1:8787/health) to check for HTTP 200 and `{"status":"ok"}`. SIGTERM and Ctrl+C stop the listener and give active requests up to three seconds to finish before closing remaining connections.
 
+Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and read status changes from `GET /events`. Monitoring continues when the client closes. Run one daemon per archive directory.
+
 **The HTTP API has no authentication or transport encryption.** Keep the loopback default when using a local authenticated reverse proxy. For direct VPN access, bind to a specific VPN address and restrict the port to trusted peers with a firewall. Do not expose the listener to the Internet.
 
 ## Development
@@ -27,7 +29,7 @@ The default shell includes Codex and the media experiments. The smaller CI shell
 nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh
 ```
 
-This checks formatting, builds the locked workspace, runs Clippy and the Rust tests, and exercises a real process with display variables removed. The process test uses an ephemeral loopback port, stops the daemon, restarts on the same port and checks failure cases. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.
+This checks formatting, builds the locked workspace, runs Clippy and the Rust tests, and exercises real daemon processes with display variables removed. The process tests cover restart, subscription edits, SSE, shutdown and failure cases on ephemeral loopback ports. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.
 
 - `ephemerad` owns configuration, storage, the HTTP listener and platform discovery.
 - `ephemera-api` defines wire types for the daemon and clients.

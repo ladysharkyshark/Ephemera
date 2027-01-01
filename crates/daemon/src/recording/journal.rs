@@ -23,6 +23,11 @@ fn connect(directory: &Path, create: bool) -> Result<Connection> {
 }
 
 impl Journal {
+    /// Immutable identity and time anchors, including after a restart.
+    pub fn recording(&self) -> &Recording {
+        &self.recording
+    }
+
     pub fn create(directory: &Path, recording: Recording) -> Result<Self> {
         validate_label(&recording.broadcast.platform)?;
         validate_label(&recording.broadcast.id)?;

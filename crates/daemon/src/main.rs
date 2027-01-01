@@ -1,5 +1,6 @@
 mod kick;
 mod storage;
+mod subscriptions;
 
 use std::env;
 use std::future::IntoFuture;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use axum::{Json, Router, routing::get};
+use axum::{Json, routing::get};
 use ephemera_api::Health;
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -71,14 +72,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Config::load(path).map_err(|e| format!("config {}: {e}", path.display()))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", config.listen))?;
-    storage::prepare(&config.archive_dir)
+    let _archive = storage::prepare(&config.archive_dir)
         .map_err(|e| format!("archive_dir {}: {e}", config.archive_dir.display()))?;
 
     let address = listener.local_addr()?;
@@ -87,7 +88,9 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             "Warning: unauthenticated HTTP on {address}. Restrict access to trusted clients."
         );
     }
-    let app = Router::new().route(
+    let (stop, stopped) = oneshot::channel();
+    let (app, manage) = subscriptions::open(config.archive_dir, kick::client()?, stopped)?;
+    let app = app.route(
         "/health",
         get(async || {
             Json(Health {
@@ -102,15 +105,21 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let _ = shutdown_requested.await;
         })
         .into_future();
-    tokio::pin!(server);
+    tokio::pin!(server, manage);
     tokio::select! {
         result = &mut server => return Ok(result?),
+        () = &mut manage => return Err("subscription manager stopped".into()),
         _ = terminate.recv() => {},
         _ = interrupt.recv() => {},
     }
     let _ = shutdown.send(());
-    match timeout(SHUTDOWN_GRACE_PERIOD, server).await {
-        Ok(result) => result?,
+    let _ = stop.send(());
+    match timeout(SHUTDOWN_GRACE_PERIOD, async {
+        tokio::join!(server, manage)
+    })
+    .await
+    {
+        Ok((result, ())) => result?,
         Err(_) => eprintln!("ephemerad: shutdown deadline reached, closing remaining connections"),
     }
     Ok(())
