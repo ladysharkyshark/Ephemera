@@ -10,7 +10,7 @@
         cargo rustc rustfmt clippy git coreutils
       ];
       gst = pkgs.gst_all_1;
-      # The Kick capture probe uses only the standard library in this interpreter.
+      # The Kick probe uses this interpreter and ffprobe from ffmpeg-full.
       python = pkgs.python3.withPackages (ps: [ ps.pygobject3 ps.gst-python ]);
       plugins = with gst; [
         gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav

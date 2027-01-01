@@ -77,7 +77,7 @@ On both GStreamer versions the explicit timeline case with eight initial segment
 
 Run from the repository root. The first two commands inspect files offline. The
 last one makes three anonymous GET requests without following redirects. The
-probe uses Python's standard library in the development shell.
+probe uses Python's standard library and the existing ffprobe in the development shell.
 
 ```sh
 nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py experiments/fixtures/kick.json
@@ -88,7 +88,7 @@ nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py 
 Keep HARs local under ignored `logs/`. They may include account access and
 signed media URLs. The synthetic HAR subset should show matching IDs, a
 matching master and one 1080p media playlist with one segment. The inspector
-assumes requests in chronological order and absolute variant URLs. A missing
+assumes requests in chronological order and follows relative variant URLs. A missing
 match can mean an incomplete capture. Header presence alone cannot establish
 viewer entitlement or whether the browser was signed in.
 
@@ -117,3 +117,28 @@ viewer entitlement or whether the browser was signed in.
   session expiry separately from developer OAuth refresh. Never replay HAR
   credentials. Curiosa's scoped cookie jar and token redaction are candidates
   for Rust acquisition once the required session behavior is known.
+
+### Signed-out browser comparison, December 31, 2026
+
+Times below are seconds since the first HAR entry. The xQc capture started
+at 20:34:06 UTC−05:00. Metadata and playback returned 200 without an
+Authorization header. The broadcast ID and start time matched the earlier
+capture. The offline control (anythingelse) returned a channel page with a
+null livestream and made no separate livestream or playback request.
+Treat an embedded null as an observation pending confirmation of its scope.
+
+- The live master at 4.1 s advertised five renditions. Media playlists
+  progressed from 360p through 720p to 1080p at 9.3 s. The last observed
+  live playlist at 17.3 s contained 28 seconds of media.
+- At 51.1 s the browser requested the VOD master identified by the playback
+  response. Its 1080p playlist had ENDLIST and 2,222 segments totalling
+  approximately 6 h 11 min. This establishes access to earlier material.
+  Whether this snapshot advances during the same broadcast needs another read.
+- Five 1080p VOD segment requests returned 200 between 52.5 and 60.5 s.
+  Five 720p requests returned 200 from 69.3 to 72.9 s. No rejected 1080p
+  request was observed. The trace cannot distinguish a client quality change
+  from server enforcement of the reported guest trial.
+- FFprobe read one captured MPEG-TS sample per matched VOD resolution
+  (360p, 720p, 1080p) over stdin. Each contained H.264, one stereo 48 kHz AAC
+  stream and timed ID3. Audio mix equivalence and live segment contents remain
+  unverified. No credentials or media requests were replayed.

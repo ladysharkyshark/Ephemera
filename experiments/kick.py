@@ -6,22 +6,68 @@ import datetime
 import json
 import platform
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 
 def inspect_capture(path):
     broadcasts = set()
-    live_urls = {}
+    playback = {}
+    segments = {}
+    sampled = set()
+    start = None
     variants = {}
     for entry in json.loads(path.read_bytes())["log"]["entries"]:
         request = entry["request"]
+        if request.get("method") == "OPTIONS":
+            continue
+        elapsed = None
+        if entry.get("startedDateTime"):
+            instant = datetime.datetime.fromisoformat(entry["startedDateTime"])
+            start = start or instant
+            elapsed = round((instant - start).total_seconds(), 1)
         url = urlsplit(request["url"])
         response = entry["response"]
         content = response["content"]
         body = content.get("text", "")
+        if content.get("mimeType") == "video/mp2t":
+            variant = segments.get(request["url"])
+            print("TS", elapsed, variant, int(response["status"]))
+            if (
+                variant
+                and variant not in sampled
+                and content.get("encoding") == "base64"
+                and body
+            ):
+                probe = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "quiet",
+                        "-protocol_whitelist",
+                        "pipe",
+                        "-f",
+                        "mpegts",
+                        "-show_entries",
+                        "stream=codec_name,width,height,channels,sample_rate",
+                        "-of",
+                        "json",
+                        "pipe:0",
+                    ],
+                    check=False,
+                    input=base64.b64decode(body),
+                    capture_output=True,
+                    timeout=10,
+                )
+                if probe.returncode == 0:
+                    streams = json.loads(probe.stdout).get("streams", [])
+                    if streams:
+                        print("streams", streams)
+                        sampled.add(variant)
+            continue
         if content.get("encoding") == "base64":
             if "mpegurl" not in content.get(
                 "mimeType", ""
@@ -29,6 +75,12 @@ def inspect_capture(path):
                 continue
             body = base64.b64decode(body).decode()
         status = int(response["status"])
+        if (
+            url.hostname == "kick.com"
+            and re.fullmatch(r"/[\w-]+", url.path)
+            and r"\"livestream\":null" in body
+        ):
+            print("page contains null livestream", status)
         if url.hostname == "web.kick.com" and re.fullmatch(
             r"/api/v1/channels/[^/]+/livestream", url.path
         ):
@@ -57,19 +109,26 @@ def inspect_capture(path):
                     "available fields",
                     [k for k in ("live", "dvr", "vod") if links.get(k)],
                 )
-                if links.get("live"):
-                    live = urlsplit(links["live"])
-                    live_urls[live.hostname, live.path] = parse_qs(live.query).get(
-                        "token"
-                    )
+                for kind in ("live", "dvr", "vod"):
+                    if links.get(kind):
+                        link = urlsplit(links[kind])
+                        playback[link.hostname, link.path] = (
+                            kind,
+                            parse_qs(link.query).get("token"),
+                        )
         elif body.startswith("#EXTM3U"):
             if "#EXT-X-STREAM-INF:" in body:
                 token = parse_qs(url.query).get("token")
+                kind, expected = playback.get(
+                    (url.hostname, url.path), ("unknown", None)
+                )
                 print(
                     "master",
+                    elapsed,
                     status,
-                    "matches playback path and token",
-                    bool(token and token == live_urls.get((url.hostname, url.path))),
+                    kind,
+                    "token match",
+                    bool(token and token == expected),
                 )
                 print("audio declarations", body.count("#EXT-X-MEDIA:TYPE=AUDIO"))
                 lines = body.splitlines()
@@ -80,17 +139,30 @@ def inspect_capture(path):
                                 r"(BANDWIDTH|RESOLUTION|FRAME-RATE)=([0-9.x]+)", line
                             )
                         )
-                        variants[lines[index + 1]] = fields.get("RESOLUTION")
+                        variants[urljoin(request["url"], lines[index + 1])] = (
+                            kind,
+                            fields.get("RESOLUTION"),
+                        )
                         print("variant", fields)
             else:
                 print(
                     "media",
+                    elapsed,
                     status,
                     "resolution",
                     variants.get(request["url"]),
                     "segments",
                     body.count("#EXTINF:"),
+                    "seconds",
+                    round(sum(map(float, re.findall(r"#EXTINF:([\d.]+)", body)))),
+                    "ended",
+                    "#EXT-X-ENDLIST" in body,
                 )
+                for line in body.splitlines():
+                    if line and not line.startswith("#"):
+                        segments[urljoin(request["url"], line)] = variants.get(
+                            request["url"]
+                        )
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
