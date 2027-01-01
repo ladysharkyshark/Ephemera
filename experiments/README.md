@@ -144,3 +144,50 @@ B-frames, independent audio boundaries and a 100 ms lead. It also checks
 byte-range responses and immutable retries after backfill and completion.
 See the [playback guide](../docs/playback.md#playback-findings) for
 the sparse-window failure, public retest and limits of these checks.
+
+## Wayland desktop (#9)
+
+[The desktop test](../tests/desktop.py) runs the real Iced client against a
+fresh instance of the [loopback DVR](#source-dvr-over-http-8). A private
+niri session inside headless Weston receives virtual keyboard and pointer
+events. Mesa renders in software. Temporary application state and disabled
+audio outputs keep the test independent of the host desktop.
+
+```sh
+nix develop --quiet --no-update-lock-file .#ci --command bash -ec '
+  cargo build --quiet --locked -p ephemera-desktop
+  export EPHEMERA_TEST_DESKTOP="$(realpath "${CARGO_TARGET_DIR:-target}/debug/ephemera-desktop")"
+  export PYTHONDONTWRITEBYTECODE=1
+  cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr -- --nocapture
+  EPHEMERA_DVR_HD=1 cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr -- --nocapture
+  EPHEMERA_DVR_LONG_PAUSE=1 cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr -- --nocapture
+'
+```
+
+CI runs the first case. All three read frame IDs back from Weston's
+output. The test subscribes, plays from the beginning, pauses, scrubs,
+selects 1.37× with the slider and chooses 1.5× with a preset. It measures
+the rate before and after reaching live and again after rewinding. It also
+checks that `scaletempo` receives the rate change, reopens the app, resumes
+at the saved broadcast offset, goes live, waits for new media, replays
+the finished recording and edits the subscription.
+
+The optional long-pause run branches after selecting 1.37×. It checks
+that the client releases its 120-second lease after a minute paused,
+then resumes at four seconds on a new session. The measured rate after
+that pause was 1.37×. Set `EPHEMERA_SCREENSHOTS` to an existing directory
+to save the synthetic test screens while debugging.
+
+| Source | Catch-up | Near live | After rewind |
+| --- | ---: | ---: | ---: |
+| 320×160 at 25 fps | 1.50× | 0.99× | 1.51× |
+| 1920×1080 at 60 fps | 1.50× | 1.00× | 1.50× |
+
+The first pass with GStreamer 1.28.9 stalled after a flushing rate change.
+The DASH demuxer's automatic buffering threshold was ten seconds while
+the recording had only four seconds left. The [desktop hook](../crates/desktop/src/buffering.rs)
+sets `dashdemux2`'s `low-watermark-time` to one second before the demuxer
+creates tracks. This allowed playback to keep advancing through the
+transition. The measurements sample frames at the compositor and verify
+the audio filter was active. [Physical display and audio validation](https://github.com/ladysharkyshark/Ephemera/issues/12)
+remains separate.

@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "curiosa": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798611456,
+        "narHash": "sha256-vYhsVYKQR4693vM56pk4E6+/o8Thc7hcLDoI4MQtiFc=",
+        "owner": "ladysharkyshark",
+        "repo": "curiosa",
+        "rev": "e5193c9cd051b235fe63a042f8790fe49d04054b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ladysharkyshark",
+        "repo": "curiosa",
+        "rev": "e5193c9cd051b235fe63a042f8790fe49d04054b",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1798117420,
@@ -18,7 +35,30 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "curiosa": "curiosa",
+        "nixpkgs": "nixpkgs",
+        "rust-overlay": "rust-overlay"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798188568,
+        "narHash": "sha256-zR9G53h4TAvsmN52sMBS+rL/vtlmomckxqg9Fj0D1aY=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "cd348bd66904e06aa4b086710f02488146d47b65",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "cd348bd66904e06aa4b086710f02488146d47b65",
+        "type": "github"
       }
     }
   },
