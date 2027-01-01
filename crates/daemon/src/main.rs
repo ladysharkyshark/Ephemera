@@ -1,3 +1,4 @@
+mod kick;
 mod storage;
 
 use std::env;
@@ -51,11 +52,17 @@ impl Config {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [path] = args.as_slice() else {
-        eprintln!("Usage: ephemerad <config.toml>");
-        return ExitCode::FAILURE;
+    let result = match args.as_slice() {
+        [command, url, options @ ..] if command == "--probe-kick" => {
+            kick::probe(url, options).await
+        }
+        [path] if path != "--probe-kick" => run(Path::new(path)).await,
+        _ => Err(
+            "usage: ephemerad <config.toml> | --probe-kick <channel-url> [--cookie-stdin [--verify-hd]]"
+                .into(),
+        ),
     };
-    match run(Path::new(path)).await {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("ephemerad: {err}");

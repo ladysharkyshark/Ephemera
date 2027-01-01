@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The current daemon validates its storage directory and serves a health check. Recording and the Wayland player are planned. See the [design](PLAN.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon validates its storage directory, serves a health check and includes a [Kick discovery probe](docs/kick.md). Recording and the Wayland player are planned. See the [design](PLAN.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 
@@ -13,7 +13,7 @@ cp -n ephemera.example.toml ~/.config/ephemera/config.toml
 cargo run -q --locked -p ephemerad -- ~/.config/ephemera/config.toml
 ```
 
-The daemon takes one TOML file. Set `archive_dir` to a writable directory. The daemon creates missing directories and checks write access. Relative paths start at the directory containing the supplied config path. Use an absolute path for a dedicated archive volume and ensure it is mounted before startup. Restart after editing.
+In server mode the daemon takes one TOML file. Set `archive_dir` to a writable directory. The daemon creates missing directories and checks write access. Relative paths start at the directory containing the supplied config path. Use an absolute path for a dedicated archive volume and ensure it is mounted before startup. Restart after editing.
 
 The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](http://127.0.0.1:8787/health) to check for HTTP 200 and `{"status":"ok"}`. SIGTERM and Ctrl+C stop the listener and give active requests up to three seconds to finish before closing remaining connections.
 
@@ -29,6 +29,6 @@ nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh
 
 This checks formatting, builds the locked workspace, runs Clippy and unit tests, and exercises a real process with display variables removed. The process test uses an ephemeral loopback port, stops the daemon, restarts on the same port and checks failure cases. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.
 
-- `ephemerad` owns configuration, storage and the HTTP listener.
+- `ephemerad` owns configuration, storage, the HTTP listener and platform discovery.
 - `ephemera-api` defines wire types for the daemon and clients.
 - `ephemera-desktop` reserves the client workspace member for the player.

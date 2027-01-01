@@ -75,148 +75,42 @@ On both GStreamer versions the explicit timeline case with eight initial segment
 
 ## Kick discovery (#3)
 
-Run from the repository root. The first two commands inspect files offline. The
-last one makes three anonymous GET requests without following redirects. The
-probe uses Python's standard library and the existing ffprobe in the development shell.
+See [Kick discovery and source selection](../docs/kick.md) for the native
+daemon probe, viewer session renewal, observed quality changes and VOD
+evidence. The following diagnostics run independently of the daemon.
+
+### Inspect a capture offline
 
 ```sh
-nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py experiments/fixtures/kick.json
-nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py logs/*.har
-nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py --public xqc
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py experiments/fixtures/kick.json
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py --frames logs/*.har
 ```
 
-Keep HARs local under ignored `logs/`. They may include account access and
-signed media URLs. The synthetic HAR subset should show matching IDs, a
-matching master and one 1080p media playlist with one segment. The inspector
-assumes requests in chronological order and follows relative variant URLs. A missing
-match can mean an incomplete capture. Header presence alone cannot establish
-viewer entitlement or whether the browser was signed in.
+The [synthetic fixture](fixtures/kick.json) should show matching broadcast
+IDs, one master, a 1080p media playlist with one segment and an offline
+channel. The [inspector](kick.py) assumes chronological entries and resolves
+relative HLS paths. Incomplete captures can leave entries unmatched. It
+never replays a request from a file. Treat HARs as credentials and keep them
+local in ignored `logs/`. Never attach a raw capture to a report.
 
-### Initial observations
+With `--frames`, ffprobe reads the captured HTTP 200 MPEG-TS bodies through
+stdin. The report includes decoded frame dimensions, rates and zero padding.
+For overlapping VOD variants it compares single-track AAC packets at the same
+program date and presentation timestamp, skipping each body's first and last
+packets. It prints counts and omits the packet hashes. A partial body can
+establish dimensions without establishing playback of a complete segment.
 
-- On December 31, 2026 the xQc browser capture showed HTTP 200 for
-  `GET web.kick.com/api/v1/channels/{slug}/livestream`. The value of
-  `data.livestream.id` matched both the identifier in
-  `POST /api/v1/stream/{id}/playback` and the response's `video_session.video_id`.
-  The POST carried authorization. Check ID stability across reconnects.
-- The host, path and token in `playback_url.live` matched the HLS master
-  request. The master and three media playlist requests returned 200.
-  Five H.264 variants advertised AAC, topping out at 1920×1080 at 60 fps
-  and about 8.78 Mbit/s. There were no separate AUDIO declarations.
-  Two media requests matched the 640×360 variant. Count actual tracks
-  from media samples before concluding that the audio mixes are identical.
-- At 01:34 UTC on January 1, 2027, anonymous Python 3.14.11 requests for
-  xqc and kick each returned 403 on the channel page, legacy v2 channel
-  metadata and web v1 livestream lookup. Neither channel's current status
-  was established. Treat access failures separately from offline responses.
-  A separate anonymous request for the unsigned DVR playlist returned 403.
-  The playback response included live, DVR and VOD fields. Availability of
-  earlier footage remains unknown.
-- Compare signed-out live and offline browser sessions next. Verify a short
-  media read, reconnect and URL refresh within one broadcast. Test viewer
-  session expiry separately from developer OAuth refresh. Never replay HAR
-  credentials. Curiosa's scoped cookie jar and token redaction are candidates
-  for Rust acquisition once the required session behavior is known.
-
-### Signed-out browser comparison, December 31, 2026
-
-Times below are seconds since the first HAR entry. The xQc capture started
-at 20:34:06 UTC−05:00. Metadata and playback returned 200 without an
-Authorization header. The broadcast ID and start time matched the earlier
-capture. The offline control (anythingelse) returned a channel page with a
-null livestream and made no separate livestream or playback request.
-Treat an embedded null as an observation pending confirmation of its scope.
-
-- The live master at 4.1 s advertised five renditions. Media playlists
-  progressed from 360p through 720p to 1080p at 9.3 s. The last observed
-  live playlist at 17.3 s contained 28 seconds of media.
-- At 51.1 s the browser requested the VOD master identified by the playback
-  response. Its 1080p playlist had ENDLIST and 2,222 segments totalling
-  approximately 6 h 11 min. This establishes access to earlier material.
-  Whether this snapshot advances during the same broadcast needs another read.
-- Five 1080p VOD segment requests returned 200 between 52.5 and 60.5 s.
-  Five 720p requests returned 200 from 69.3 to 72.9 s. No rejected 1080p
-  request was observed. The trace cannot distinguish a client quality change
-  from server enforcement of the reported guest trial.
-- FFprobe read one captured MPEG-TS sample per matched VOD resolution
-  (360p, 720p, 1080p) over stdin. Each contained H.264, one stereo 48 kHz AAC
-  stream and timed ID3. Audio mix equivalence and live segment contents remain
-  unverified. No credentials or media requests were replayed.
-
-The viewer reported no manual rewind and a possible pause. The first VOD
-segment requested was sixth from the end (01:33:47 UTC), about 70 seconds
-behind request time. The 720p requests repeated four intervals already fetched
-at 1080p. Request order therefore cannot establish the displayed position.
-The last live playlist lacked ENDLIST. The VOD snapshot ended about ten seconds
-behind its request time. Neither a broadcast end nor a pause is confirmed.
-
-The viewer also reported that the guest HD trial requires an explicit choice
-and becomes available again after clearing site cookies. This suggests browser
-state affects the offer. It does not identify where quality limits are enforced.
-Compare uninterrupted signed-out playback with and without accepting the offer,
-keeping the live player in view and recording the selection time.
-
-### Uninterrupted guest playback with HD trial
-
-Run `nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py --frames logs/*uninterrupted*.har`
-to decode the saved HTTP 200 transport stream responses locally. Live CDN
-responses used application/octet-stream. The media request URLs did not
-always match playlist entries exactly, so use decoded heights for this test.
-HTTP 206 responses are excluded from the frame count analysis.
-
-The 129-second capture started December 31, 2026 at 20:42:24 UTC−05:00
-with browser caching disabled. One playback POST and one live master
-succeeded. No VOD master appeared. The live master advertised five variants.
-Request start times from the HAR and decoded heights were as follows.
-
-| Seconds from capture start | Video height |
-|---|---:|
-| 8.02 | 360 |
-| 9.47–10.92 | 720 |
-| 11.60–70.71 | 1080 |
-| 71.65–90.88 | 720 |
-| 93.06–129.00 | 480 |
-
-The first 720p request after the trial began 60.05 seconds after the first
-1080p segment request. No CDN HTTP error or replacement master preceded the
-switch. This is consistent with a player timer. The trace cannot establish
-whether the server would authorize a later 1080p request. The popup click
-and screen presentation times are unknown. The later 480p switch has no
-confirmed cause. Disabling browser caching still allows player buffering.
-
-The viewer confirmed both downgrades were automatic. Their timing alone
-cannot identify the reason for the second change.
-
-### Public playback in headless Firefox
+### Compare public clients
 
 ```sh
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py --public xqc
 nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick_browser.py xqc anythingelse
 ```
 
-Use current live and offline channel slugs. This opens public pages in a
-temporary signed-out profile with Firefox's built-in Marionette interface.
-The browser loads the ordinary web player. The probe requests muted playback
-if paused on a matched stream and reports aggregate observations. It never
-selects a trial or quality. A navigation can take longer than the observation
-loop, whose times start after Firefox acknowledges navigation.
-
-On January 1, 2027 at 01:49 UTC the default Python client received HTTP 403
-with Cloudflare error 1010 on the xQc page. In the browser captures, the
-numeric channel livestream ID differed from the UUID used for playback.
-The embedded livestream's vod_id matched the web livestream metadata ID
-and playback path across three xQc page loads. Check the relationship on
-more channels before relying on it.
-
-The probe compares UUIDs locally and reports whether any embedded vod_id
-matches a playback request. A null livestream in page state is an offline
-hint. Verify it alongside playback activity. A video element alone appeared
-on both channels. Frame counts include dropped frames and cannot establish
-smoothness. A browser playback result does not establish whether a separate
-daemon HTTP client can refresh or retrieve media.
-
-At 01:54 UTC on January 1, 2027 the pinned Firefox 162.0.2 run showed
-HTTP 200 metadata and playback, a matching UUID and 579 frames at 720p for
-xqc. The anythingelse control showed metadata 200, a null livestream, no
-playback entry and zero frames. In another run the frame count rose from
-545 to 3,189 at 720p while the Resource Timing list lacked the playback
-request. An absent entry cannot establish a failed request or offline state.
+Choose a currently live channel and an offline control. The first command
+makes four anonymous GET requests without following redirects. The
+[Firefox probe](kick_browser.py) uses Marionette in a disposable, signed-out
+headless profile. It requests muted playback if paused on a matched broadcast
+and leaves the quality and trial controls alone. Timings start after Firefox
+acknowledges navigation. Counts include dropped frames. A missing Resource
+Timing entry or an idle video element cannot establish offline status.

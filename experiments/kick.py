@@ -2,7 +2,9 @@
 
 import argparse
 import base64
+import collections
 import datetime
+import itertools
 import json
 import platform
 import re
@@ -13,13 +15,53 @@ from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 
+def audio_packets(data):
+    """Compare only complete interior packets of a single captured AAC track."""
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            "mpegts",
+            "-select_streams",
+            "a",
+            "-show_data_hash",
+            "sha256",
+            "-show_entries",
+            "stream=codec_name:packet=pts,data_hash",
+            "-of",
+            "json",
+            "pipe:0",
+        ],
+        check=False,
+        input=data,
+        capture_output=True,
+        timeout=10,
+    )
+    if probe.returncode:
+        return {}
+    result = json.loads(probe.stdout)
+    if [s.get("codec_name") for s in result.get("streams", [])] != ["aac"]:
+        return {}
+    return {
+        p["pts"]: p["data_hash"]
+        for p in result.get("packets", [])[1:-1]
+        if "pts" in p and "data_hash" in p
+    }
+
+
 def inspect_capture(path, frames):
     broadcasts = set()
     playback = {}
     segments = {}
     sampled = set()
+    samples = {}
     start = None
     variants = {}
+    vod_audio = collections.defaultdict(dict)
     for entry in json.loads(path.read_bytes())["log"]["entries"]:
         request = entry["request"]
         if request.get("method") == "OPTIONS":
@@ -38,7 +80,7 @@ def inspect_capture(path, frames):
             url.hostname or ""
         ).endswith(".live-video.net")
         if live_binary or content.get("mimeType") == "video/mp2t":
-            variant = segments.get(request["url"])
+            variant, program_time = segments.get(request["url"], (None, None))
             print("TS", elapsed, variant, int(response["status"]))
             if (
                 (frames or (variant and variant not in sampled))
@@ -46,9 +88,23 @@ def inspect_capture(path, frames):
                 and content.get("encoding") == "base64"
                 and body
             ):
-                fields = "stream=codec_name,width,height,channels,sample_rate"
+                data = base64.b64decode(body)
+                if (
+                    frames
+                    and program_time
+                    and variant
+                    and variant[0] == "vod"
+                    and variant[1]
+                ):
+                    packets = audio_packets(data)
+                    if packets:
+                        vod_audio[program_time][variant[1]] = packets
+                padded = len(data) - len(data.rstrip(b"\x00")) >= 188
+                fields = (
+                    "stream=codec_name,width,height,channels,sample_rate,avg_frame_rate"
+                )
                 if frames:
-                    fields += ":frame=height"
+                    fields += ":frame=height,width"
                 probe = subprocess.run(
                     [
                         "ffprobe",
@@ -65,23 +121,33 @@ def inspect_capture(path, frames):
                         "pipe:0",
                     ],
                     check=False,
-                    input=base64.b64decode(body),
+                    input=data,
                     capture_output=True,
                     timeout=10,
                 )
                 if probe.returncode == 0:
                     result = json.loads(probe.stdout)
-                    if frames:
-                        heights = {
-                            f["height"]
-                            for f in result.get("frames", [])
-                            if "height" in f
-                        }
-                        print("decoded heights", elapsed, sorted(heights))
                     streams = result.get("streams", [])
-                    if streams:
+                    if frames:
+                        video = [f for f in result.get("frames", []) if "height" in f]
+                        sizes = {(f["width"], f["height"]) for f in video}
+                        if len(sizes) == 1:
+                            size = sizes.pop()
+                            rates = {
+                                s.get("avg_frame_rate")
+                                for s in streams
+                                if "height" in s
+                            }
+                            rate = rates.pop() if len(rates) == 1 else None
+                            sample = samples.setdefault((*size, rate), [])
+                            sample.append((elapsed, len(video), padded))
+                        else:
+                            print("mixed or missing video frames", elapsed)
+                    if streams and variant not in sampled:
                         print("streams", streams)
                         sampled.add(variant)
+                else:
+                    print("ffprobe could not read response", elapsed)
             continue
         if content.get("encoding") == "base64":
             if "mpegurl" not in content.get(
@@ -96,15 +162,40 @@ def inspect_capture(path, frames):
             and r"\"livestream\":null" in body
         ):
             print("page contains null livestream", status)
-        if url.hostname == "web.kick.com" and re.fullmatch(
+        if url.hostname == "kick.com" and re.fullmatch(
+            r"/api/v2/channels/[^/]+/info", url.path
+        ):
+            print("channel info", status)
+            if status == 200 and body:
+                info = json.loads(body)
+                stream = info.get("livestream")
+                if (
+                    info.get("slug") != url.path.split("/")[-2]
+                    or "livestream" not in info
+                ):
+                    print("unconfirmed channel")
+                elif stream is None:
+                    print("offline")
+                elif stream.get("is_live") is True and stream.get("vod_id"):
+                    broadcasts.add(stream["vod_id"])
+                    print(
+                        "live with broadcast ID",
+                        "playback URL present",
+                        bool(info.get("playback_url")),
+                    )
+                else:
+                    print("unconfirmed broadcast")
+        elif url.hostname == "web.kick.com" and re.fullmatch(
             r"/api/v1/channels/[^/]+/livestream", url.path
         ):
             print("metadata", status)
             if status == 200 and body:
-                stream = json.loads(body)["data"]["livestream"]
-                if stream is None:
-                    print("no livestream")
+                stream = json.loads(body)["data"].get("livestream")
+                if not stream or not stream.get("id"):
+                    print("no livestream metadata")
                 else:
+                    if broadcasts:
+                        print("previously observed ID", str(stream["id"]) in broadcasts)
                     broadcasts.add(str(stream["id"]))
                     print("broadcast present")
         elif url.hostname == "web.kick.com" and re.fullmatch(
@@ -173,11 +264,43 @@ def inspect_capture(path, frames):
                     "ended",
                     "#EXT-X-ENDLIST" in body,
                 )
+                program_time = None
                 for line in body.splitlines():
-                    if line and not line.startswith("#"):
-                        segments[urljoin(request["url"], line)] = variants.get(
-                            request["url"]
+                    if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                        program_time = line.split(":", 1)[1]
+                    elif line and not line.startswith("#"):
+                        segments[urljoin(request["url"], line)] = (
+                            variants.get(request["url"]),
+                            program_time,
                         )
+                        program_time = None
+
+    for (width, height, rate), records in samples.items():
+        print(
+            f"{width}x{height} at {rate} fps",
+            len(records),
+            "bodies",
+            "first/last request (s)",
+            records[0][0],
+            records[-1][0],
+            "frames decoded",
+            sum(count for _, count, _ in records),
+            "zero-padded bodies",
+            sum(padded for _, _, padded in records),
+        )
+    for audio in vod_audio.values():
+        for a, b in itertools.combinations(sorted(audio), 2):
+            common = audio[a].keys() & audio[b].keys()
+            if common:
+                print(
+                    "VOD AAC",
+                    a,
+                    b,
+                    "same program time and PTS",
+                    len(common),
+                    "identical packets",
+                    sum(audio[a][pts] == audio[b][pts] for pts in common),
+                )
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -191,6 +314,7 @@ def probe(channel):
     opener = urllib.request.build_opener(NoRedirect)
     for stage, endpoint in [
         ("page", f"https://kick.com/{channel}"),
+        ("channel info", f"https://kick.com/api/v2/channels/{channel}/info"),
         ("legacy metadata", f"https://kick.com/api/v2/channels/{channel}"),
         (
             "metadata",
@@ -201,7 +325,9 @@ def probe(channel):
             with opener.open(endpoint, timeout=10) as response:
                 print(stage, response.status)
                 if stage == "metadata" and response.status == 200:
-                    stream = json.loads(response.read(1000000))["data"]["livestream"]
+                    stream = json.loads(response.read(1000000))["data"].get(
+                        "livestream"
+                    )
                     print(
                         "broadcast present"
                         if stream and stream.get("id")

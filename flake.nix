@@ -10,14 +10,14 @@
         cargo rustc rustfmt clippy git coreutils
       ];
       gst = pkgs.gst_all_1;
-      # The Kick probe uses this interpreter and ffprobe from ffmpeg-full.
+      # GStreamer bindings are only used by the playback experiments.
       python = pkgs.python3.withPackages (ps: [ ps.pygobject3 ps.gst-python ]);
       plugins = with gst; [
         gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
       ];
     in {
       devShells.x86_64-linux.kick = pkgs.mkShell {
-        packages = with pkgs; [ firefox python3 ruff ];
+        packages = workspaceTools ++ (with pkgs; [ firefox ffmpeg-full python3 ruff ]);
       };
 
       devShells.x86_64-linux.ci = pkgs.mkShell {
