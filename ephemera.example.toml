@@ -1,6 +1,16 @@
-# Enabled subscriptions record here automatically. Monitor free space.
 # Paths are relative to this file unless absolute.
 archive_dir = "recordings"
 
 # The HTTP API has no authentication. Keep it on loopback unless access is restricted.
 listen = "127.0.0.1:8787"
+
+# Enabled subscriptions record automatically. The default never deletes files.
+# See docs/storage.md before enabling any removal policy. All sizes are bytes.
+[storage]
+completed_target_bytes = 500_000_000_000
+minimum_free_bytes = 5_000_000_000
+forecast_minutes = 60
+retention = "notify"
+pinned = []
+# expire_after_days = 30
+# minimum_free_by_path = { "kick" = 10_000_000_000 }

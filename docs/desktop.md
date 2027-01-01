@@ -24,6 +24,9 @@ over HTTP. The daemon handles Kick access and owns the archive.
 - **Recordings** shows live and finished broadcasts, the amount stored and
   each recording's UTC start. Filter by status or search for a channel or
   broadcast ID. Check Channels for capture errors, retries and gaps.
+- **Storage** beside **Add channel** shows available space, active and
+  completed bytes, the forecast, protection reasons and recent interruptions.
+  Set the [retention policy and pins](storage.md) in the daemon config.
 - **From start** opens the earliest available video in a new session, including
   any newly captured history. **Watch live** and **Go live** aim three seconds
   behind the latest stored frame, or the beginning of the newest continuous

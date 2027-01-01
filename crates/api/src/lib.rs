@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod playback;
+pub mod storage;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,7 @@ pub enum SubscriptionStatus {
 pub enum SubscriptionError {
     Platform,
     Storage,
+    Space,
     Media,
 }
 
@@ -55,6 +57,9 @@ pub struct CaptureStatus {
     pub video_fragments: i64,
     pub audio_fragments: i64,
     pub stored_bytes: i64,
+    /// Sum of measured rates for tracks with at least 30 seconds of verified media.
+    #[serde(default)]
+    pub media_bytes_per_second: u64,
     pub video_gap_us: i64,
     pub audio_gap_us: i64,
     pub degraded_fragments: i64,

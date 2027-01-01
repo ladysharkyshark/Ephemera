@@ -309,7 +309,7 @@ fn version_one_upgrades_only_after_matching_the_broadcast() -> Result<()> {
     assert_eq!(journal.capture_status()?.stored_bytes, 0);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        4
+        5
     );
     Ok(())
 }
@@ -627,12 +627,12 @@ fn missing_and_incompatible_journals_are_never_silently_initialized() -> Result<
     let db = rusqlite::Connection::open(path)?;
     db.execute_batch("CREATE TABLE other (id INTEGER PRIMARY KEY)")?;
     assert!(Journal::create(dir.path(), recording()).is_err());
-    db.pragma_update(None, "user_version", 5)?;
+    db.pragma_update(None, "user_version", 6)?;
     assert!(Journal::open(dir.path(), &recording().broadcast).is_err());
     assert!(Journal::create(dir.path(), recording()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        5
+        6
     );
     Ok(())
 }
@@ -680,7 +680,34 @@ fn playback_of_an_old_recording_is_read_only_until_writer_reconnects() -> Result
     assert_eq!(current.revision, summary.revision);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        4
+        5
     );
+    Ok(())
+}
+
+#[test]
+fn storage_forecast_uses_verified_duration_and_counts_staging_bytes_separately() -> Result<()> {
+    use ephemerad::recording::recording_usage;
+    let root = tempdir()?;
+    let identity = recording().broadcast;
+    let mut journal = Journal::create(root.path(), recording())?;
+    journal.observe_window("video", None, "main", Some(0..30 * SECOND))?;
+    for start in (0..28).step_by(2) {
+        save(&mut journal, start, &[0x47; 100])?;
+    }
+    assert_eq!(journal.capture_status()?.media_bytes_per_second, 0);
+    save(&mut journal, 28, &[0x47; 100])?;
+    assert_eq!(journal.capture_status()?.media_bytes_per_second, 50);
+    drop(journal);
+    let path = root.path().join("journal.sqlite3");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute("UPDATE source_files SET ready = 0 WHERE start_us = 0", [])?;
+    let old = root.path().join("source/video-0.ts");
+    let staging = old.with_extension("part");
+    fs::rename(old, &staging)?;
+    fs::write(staging, [0x47; 31])?;
+    let (end, bytes) = recording_usage(root.path(), &identity)?;
+    assert!(end.is_none());
+    assert_eq!(bytes, path.metadata()?.len() + 14 * 100 + 31);
     Ok(())
 }

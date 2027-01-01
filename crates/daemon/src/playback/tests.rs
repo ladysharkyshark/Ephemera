@@ -122,7 +122,8 @@ async fn growing_source_dvr() {
         directory: dir.path().join("kick/fixture"),
         chat: Arc::new(Once::new()),
     };
-    let (app, manage) = subscriptions::open(dir.path().to_owned(), feed, stopped).unwrap();
+    let (app, manage) =
+        subscriptions::open(crate::storage::Storage::fixture(dir.path()), feed, stopped).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let manager = tokio::spawn(manage);
@@ -475,4 +476,60 @@ fn only_advertise_available_audio_and_independent_video() {
     assert_eq!(manifest.matches(r#"contentType="audio""#).count(), 1);
     assert!(view.segment(0, 1, 2).is_none());
     assert!(view.segment(1, 1, 1).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_retains_the_session_and_its_last_outstanding_request() {
+    use crate::storage::{Policy, Storage};
+    use ephemera_api::storage::Retention;
+    use ephemerad::recording::finish_recording;
+
+    let dir = tempdir().unwrap();
+    let directory = dir.path().join("kick/test");
+    let mut journal = journal(dir.path());
+    journal
+        .save_source(
+            0..2 * SECOND,
+            SourceFragment::Video(fragment(0)),
+            b"pinned media",
+        )
+        .unwrap();
+    finish_recording(&directory, &journal.recording().broadcast, 100 * SECOND).unwrap();
+    drop(journal);
+    let storage = Storage::new(
+        dir.path().to_owned(),
+        Policy {
+            completed_target_bytes: 0,
+            retention: Retention::DeleteOldest,
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    let (_updates, current) = watch::channel(subscriptions::Snapshot::new());
+    let api = Playback::new(dir.path().to_owned(), current);
+    let response = super::open(
+        State(api.clone()),
+        Path("test".into()),
+        Query(Seek { revision: None }),
+    )
+    .await
+    .unwrap();
+    let data = to_bytes(response.into_body(), 8192).await.unwrap();
+    let session: PlaybackSession = serde_json::from_slice(&data).unwrap();
+    storage.maintain().unwrap();
+    let media = directory.join("source/video-0.ts");
+    assert_eq!(std::fs::read(&media).unwrap(), b"pinned media");
+    let request = api.lease(&session.id).unwrap();
+    tokio::time::advance(super::IDLE).await;
+    api.expire();
+    assert!(matches!(api.lease(&session.id), Err(StatusCode::GONE)));
+    storage.maintain().unwrap();
+    let report = storage.status().unwrap();
+    assert_eq!(report.in_use_bytes, report.completed_bytes);
+    assert!(report.completed_bytes >= 12);
+    assert!(media.is_file());
+    drop(request);
+    storage.maintain().unwrap();
+    assert!(!directory.exists());
+    assert_eq!(storage.status().unwrap().completed_bytes, 0);
 }

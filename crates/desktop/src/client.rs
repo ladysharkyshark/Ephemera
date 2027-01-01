@@ -7,6 +7,7 @@ use ephemera_api::{
     NewSubscription, Subscription, SubscriptionEdit,
     chat::{ChatPage, ChatQuery},
     playback::{PlaybackSession, RecordingSummary},
+    storage::StorageStatus,
 };
 use iced::{
     futures::{SinkExt, Stream},
@@ -98,6 +99,12 @@ impl Server {
 
     pub async fn library(self) -> Reply<Vec<RecordingSummary>> {
         get(self.http.get(self.url(&["recordings"]))).await
+    }
+
+    pub async fn storage(self) -> Reply<Arc<StorageStatus>> {
+        get(self.http.get(self.url(&["storage"])))
+            .await
+            .map(Arc::new)
     }
 
     pub async fn chat(self, broadcast: String, query: ChatQuery) -> Reply<Arc<ChatPage>> {

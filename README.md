@@ -19,7 +19,7 @@ The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](h
 
 Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and read status changes from `GET /events`. Browse `GET /recordings` and use a broadcast ID to [open a DASH session](docs/playback.md#open-a-recording) or [query chat by time](docs/chat.md#read-a-time-range). The archive retains deleted text and remains available after a subscription is removed. Recording continues when the client closes. Run one daemon per archive directory.
 
-**Enabled subscriptions now write media automatically, including on restart.** Budget about 3.6 GB per hour per 8 Mbit/s source. Monitor free space and disable subscriptions when finished. [Disk pressure protection](https://github.com/ladysharkyshark/Ephemera/issues/11) is still pending.
+**Enabled subscriptions write media automatically, including on restart.** The daemon reserves 5 GB plus an hour per stream by default. An 8 Mbit/s source needs about 3.6 GB per hour. The separate completed-library target is 500 GB. Open **Recordings → Storage** or `GET /storage` to check capacity. [Automatic deletion is opt-in](docs/storage.md).
 
 **The HTTP API has no authentication or transport encryption.** Keep the loopback default when using a local authenticated reverse proxy. For direct VPN access, bind to a specific VPN address and restrict the port to trusted peers with a firewall. Do not expose the listener to the Internet.
 
@@ -37,7 +37,7 @@ Open **Channels**, enter a Kick channel name or URL and choose **Subscribe**. In
 
 ## Development
 
-The default shell includes Codex and the media experiments. Both the default and CI shells include the Wayland player tools, FFmpeg, GStreamer and Python GI. All shells supply SQLite and `pkg-config`. The `chat` shell omits FFmpeg for chat-only checks.
+The default shell includes Codex and the media experiments. Both the default and CI shells include the Wayland player tools, FFmpeg, GStreamer and Python GI. All shells supply SQLite and `pkg-config`. The `chat` and `storage` shells omit FFmpeg for targeted checks.
 
 ```sh
 nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh

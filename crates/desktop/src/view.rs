@@ -5,7 +5,9 @@ use crate::{
     look::*,
 };
 use ephemera_api::{
-    Subscription as Channel, SubscriptionError, SubscriptionStatus, playback::RecordingSummary,
+    Subscription as Channel, SubscriptionError, SubscriptionStatus,
+    playback::RecordingSummary,
+    storage::{Protection, Retention, StorageStatus},
 };
 use iced::{
     Center, Color, Fill, border,
@@ -15,7 +17,8 @@ use iced::{
     },
 };
 
-fn bytes(value: i64) -> String {
+fn bytes(value: impl Into<i128>) -> String {
+    let value = value.into();
     if value >= 1_000_000_000 {
         format!("{:.2} GB", value as f64 / 1e9)
     } else {
@@ -45,12 +48,110 @@ fn heading(label: &str, subtitle: String) -> Element<'_> {
     .into()
 }
 
+fn storage_panel(status: &StorageStatus) -> Element<'_> {
+    let rule = match status.retention {
+        Retention::Notify => "Notify only",
+        Retention::DeleteExpired => "Delete expired recordings",
+        Retention::DeleteOldest => "Delete oldest eligible recordings",
+    };
+    let rule = match status.expire_after_days {
+        Some(days) => format!("{rule}   ·   {days} day expiry"),
+        None => rule.to_owned(),
+    };
+    let mut panel_rows = column![
+        row![
+            text("Storage").font(BOLD).size(19),
+            space::horizontal(),
+            text(rule).color(SOFT)
+        ]
+        .align_y(Center),
+        text(format!(
+            "{} of {} in completed recordings",
+            bytes(status.completed_bytes),
+            bytes(status.completed_target_bytes)
+        )),
+        text(format!(
+            "{} active   ·   {} unfinished   ·   {} in use",
+            bytes(status.active_bytes),
+            bytes(status.backlog_bytes),
+            bytes(status.in_use_bytes)
+        ))
+        .color(SOFT),
+    ]
+    .spacing(8);
+    for (index, volume) in status.filesystems.iter().enumerate() {
+        let name = if index == 0 { "Recordings" } else { "Settings" };
+        let ink = if volume.shortfall() > 0 { WARN } else { INK };
+        panel_rows = panel_rows.push(
+            text(format!(
+                "{name}   ·   {} free   ·   {} minimum   ·   {} forecast ({} min)",
+                bytes(volume.available_bytes),
+                bytes(volume.minimum_free_bytes),
+                bytes(volume.forecast_bytes),
+                status.forecast_minutes,
+            ))
+            .color(ink),
+        );
+    }
+    if status.waiting_bytes > 0 {
+        panel_rows = panel_rows.push(
+            text(format!(
+                "Waiting broadcasts need {} of additional reserve.",
+                bytes(status.waiting_bytes)
+            ))
+            .color(WARN),
+        );
+    }
+    let mut protected = vec![];
+    for (reason, label) in [
+        (Protection::Active, "active"),
+        (Protection::Unfinished, "unfinished"),
+        (Protection::InUse, "in use"),
+        (Protection::Pinned, "pinned"),
+        (Protection::Unrecognized, "unrecognized"),
+        (Protection::CleanupFailed, "cleanup failed"),
+    ] {
+        let count = status
+            .recordings
+            .iter()
+            .filter(|r| r.protection == Some(reason))
+            .count();
+        if count > 0 {
+            protected.push(format!("{count} {label}"));
+        }
+    }
+    if !protected.is_empty() {
+        panel_rows = panel_rows
+            .push(text(format!("Protected   ·   {}", protected.join("   ·   "))).color(SOFT));
+    }
+    for missed in status.interruptions.iter().rev().take(3) {
+        let duration = missed.end_utc_us.map_or_else(
+            || "ongoing".into(),
+            |end| clock::time(end.saturating_sub(missed.start_utc_us)),
+        );
+        panel_rows = panel_rows.push(
+            text(format!(
+                "Capture interrupted   ·   {}   ·   {}   ·   {duration}",
+                missed.channel,
+                date(missed.start_utc_us)
+            ))
+            .color(WARN),
+        );
+    }
+    container(panel_rows)
+        .style(panel)
+        .padding([16, 20])
+        .width(Fill)
+        .into()
+}
+
 fn problem(channel: &Channel) -> Option<String> {
     if let Some(error) = channel.error {
         let description = match error {
             SubscriptionError::Media => "Media unavailable",
             SubscriptionError::Platform => "Kick did not respond",
             SubscriptionError::Storage => "Cannot write the recording",
+            SubscriptionError::Space => "Recording interrupted by low disk space",
         };
         return Some(match channel.retry_after_seconds {
             Some(seconds) => format!("{description} · retry in {seconds}s"),
@@ -132,6 +233,9 @@ impl App {
         if let Some(e) = self.library_error {
             body = body.push(text(e.message()).color(WARN))
         }
+        if let Some(warning) = self.storage.as_ref().and_then(|s| s.warning.as_ref()) {
+            body = body.push(text(warning).color(WARN));
+        }
         let content = match self.page {
             Page::Recordings => self.library_view(compact),
             Page::Channels => self.channel_view(compact),
@@ -149,7 +253,7 @@ impl App {
 
     fn library_view(&self, compact: bool) -> Element<'_> {
         let live = self.recordings.iter().filter(|r| r.growing).count();
-        let total = self.recordings.iter().map(|r| r.stored_bytes).sum();
+        let total = self.recordings.iter().map(|r| r.stored_bytes).sum::<i64>();
         let count = self.recordings.len();
         let subtitle = format!(
             "{live} live   ·   {} finished   ·   {} stored",
@@ -159,7 +263,28 @@ impl App {
         let add = action("Add channel", Icon::Add, BASE)
             .style(primary)
             .on_press(Message::Page(Page::Channels));
-        let title = row![heading("Recordings", subtitle), space::horizontal(), add].align_y(Center);
+        let title = row![
+            heading("Recordings", subtitle),
+            space::horizontal(),
+            button(
+                text(if self.storage_open {
+                    "Hide storage".to_owned()
+                } else if !compact
+                    && let Some(volume) = self.storage.as_ref().and_then(|s| s.filesystems.first())
+                {
+                    format!("Storage   ·   {} free", bytes(volume.available_bytes))
+                } else {
+                    "Storage".to_owned()
+                })
+                .size(15)
+            )
+            .padding([9, 12])
+            .style(secondary)
+            .on_press(Message::ToggleStorage),
+            add
+        ]
+        .spacing(12)
+        .align_y(Center);
         let option = |filter, label: &'static str| {
             button(text(label).size(15))
                 .padding([8, 15])
@@ -185,6 +310,12 @@ impl App {
         .align_y(Center)
         .spacing(5);
         let mut body = column![title].spacing(24);
+        if self.storage_open {
+            body = body.push(match &self.storage {
+                Some(status) => storage_panel(status),
+                None => text("Storage details are unavailable.").color(WARN).into(),
+            });
+        }
         if count == 0 {
             let loading = self.fetching && self.library_error.is_none();
             let (title, hint) = if loading {

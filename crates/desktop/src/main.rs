@@ -13,6 +13,7 @@ use ephemera_api::{
     Subscription as Channel,
     chat::ChatPage,
     playback::{PlaybackSession, RecordingSummary},
+    storage::StorageStatus,
 };
 use iced::{Color, Subscription, Task, Theme, keyboard, theme, window};
 use std::{
@@ -95,6 +96,8 @@ enum Message {
     Edited(Reply<()>),
     Library,
     Recordings(Reply<Vec<RecordingSummary>>),
+    Capacity(Reply<Arc<StorageStatus>>),
+    ToggleStorage,
     Channels(Reply<Vec<Channel>>),
     Open(String, Target),
     Opened(u64, Target, Reply<Arc<PlaybackSession>>),
@@ -129,6 +132,8 @@ struct App {
     server: Server,
     history: History,
     recordings: Vec<RecordingSummary>,
+    storage: Option<Arc<StorageStatus>>,
+    storage_open: bool,
     channels: Vec<Channel>,
     library_error: Option<Error>,
     connected: bool,
@@ -149,6 +154,7 @@ impl App {
     fn new(server: Server) -> (Self, Task<Message>) {
         let tasks = Task::batch([
             Task::perform(server.clone().library(), Message::Recordings),
+            Task::perform(server.clone().storage(), Message::Capacity),
             Task::run(server.clone().events(), Message::Channels),
         ]);
         (
@@ -156,6 +162,8 @@ impl App {
                 server,
                 history: History::open().unwrap_or_default(),
                 recordings: vec![],
+                storage: None,
+                storage_open: false,
                 channels: vec![],
                 library_error: None,
                 connected: false,
@@ -264,9 +272,14 @@ impl App {
         match message {
             Library if !self.fetching => {
                 self.fetching = true;
-                return Task::perform(self.server.clone().library(), Recordings);
+                return Task::batch([
+                    Task::perform(self.server.clone().library(), Recordings),
+                    Task::perform(self.server.clone().storage(), Capacity),
+                ]);
             }
             Library => {}
+            Capacity(result) => self.storage = result.ok(),
+            ToggleStorage => self.storage_open = !self.storage_open,
             Recordings(result) => {
                 self.fetching = false;
                 self.library_error = result.as_ref().err().copied();

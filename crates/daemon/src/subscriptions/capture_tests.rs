@@ -243,7 +243,12 @@ async fn stopping_during_a_stalled_body_releases_the_recording_and_cancels_the_r
         origin,
         generation: Default::default(),
     };
-    let worker = monitor::start("stall".into(), dir.path().into(), feed, updates);
+    let worker = monitor::start(
+        "stall".into(),
+        crate::storage::Storage::fixture(dir.path()),
+        feed,
+        updates,
+    );
     timeout(Duration::from_secs(5), stalled)
         .await
         .unwrap()
@@ -279,6 +284,7 @@ async fn three_recordings_survive_disconnect_expiry_and_quality_loss() {
         .collect();
     let (updates, mut view) = watch::channel(state);
     let mut workers = Vec::new();
+    let storage = crate::storage::Storage::fixture(dir.path());
     for channel in channels {
         let feed = Feed {
             client: Client::builder().no_proxy().build().unwrap(),
@@ -287,7 +293,7 @@ async fn three_recordings_survive_disconnect_expiry_and_quality_loss() {
         };
         workers.push(monitor::start(
             channel.into(),
-            dir.path().into(),
+            storage.clone(),
             feed,
             updates.clone(),
         ));
@@ -309,9 +315,13 @@ async fn three_recordings_survive_disconnect_expiry_and_quality_loss() {
     )
     .await
     .is_ok();
+    let usage = storage.status().unwrap();
     for worker in workers {
         worker.stop().await;
     }
+    assert_eq!(usage.filesystems[0].forecast_bytes, 10_800_000_000);
+    assert!(usage.active_bytes > 0);
+    assert_eq!(usage.completed_bytes, 0);
     task.abort();
     let view = view.borrow();
     assert!(completed, "{:?}", *view);
@@ -416,4 +426,87 @@ async fn three_recordings_survive_disconnect_expiry_and_quality_loss() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn disk_fills_mid_download_then_recovers_the_live_window() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempdir().unwrap();
+    let server = Arc::new(Server {
+        video: fixture(Some("320x180")),
+        fallback: vec![],
+        audio: vec![],
+        requests: Mutex::new(vec![]),
+        advanced: watch::channel(false).0,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed = Feed {
+        client: Client::builder().no_proxy().build().unwrap(),
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        generation: Default::default(),
+    };
+    let task = tokio::spawn(server.clone().serve(listener));
+    let blocked = Arc::new(AtomicBool::new(true));
+    let mut storage = crate::storage::Storage::fixture(dir.path());
+    let flag = blocked.clone();
+    Arc::get_mut(&mut storage).unwrap().free = Some(Box::new(move || {
+        if flag.load(Ordering::Relaxed)
+            && server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.ends_with(".ts"))
+        {
+            0
+        } else {
+            12_000_000_000
+        }
+    }));
+    let (updates, mut view) =
+        watch::channel(Snapshot::from([("full".to_owned(), initial("full", true))]));
+    let worker = monitor::start("full".to_owned(), storage.clone(), feed, updates);
+    timeout(
+        Duration::from_secs(8),
+        view.wait_for(|rows| rows["full"].error == Some(SubscriptionError::Space)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let directory = dir.path().join("kick/full");
+    assert_eq!(directory.join("source").read_dir().unwrap().count(), 0);
+    let db = rusqlite::Connection::open(directory.join("journal.sqlite3")).unwrap();
+    let gaps = || {
+        db.query_row(
+            "SELECT coalesce(sum(end_us - start_us), 0) FROM source_gaps",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(gaps(), 6_000_000);
+    assert!(
+        storage.status().unwrap().interruptions[0]
+            .end_utc_us
+            .is_none()
+    );
+    blocked.store(false, Ordering::Relaxed);
+    timeout(
+        Duration::from_secs(10),
+        view.wait_for(|rows| {
+            rows["full"]
+                .capture
+                .as_ref()
+                .is_some_and(|s| s.video_fragments == 3)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(gaps(), 0);
+    let report = storage.status().unwrap();
+    assert!(report.interruptions[0].end_utc_us.is_some());
+    assert!(report.active_bytes > 0);
+    worker.stop().await;
+    task.abort();
 }

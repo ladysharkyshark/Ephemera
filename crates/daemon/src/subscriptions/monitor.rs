@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::kick::{
     capture::{Capture, Selection},
     chat,
 };
+use crate::storage::{Reservation, Storage};
 
 const POLL_SECONDS: u64 = 15;
 const FIRST_RETRY_SECONDS: u64 = 5;
@@ -70,12 +71,12 @@ impl Worker {
 
 pub(super) fn start(
     channel: String,
-    directory: PathBuf,
+    storage: Arc<Storage>,
     feed: impl Feed,
     updates: watch::Sender<Snapshot>,
 ) -> Worker {
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(run(directory, channel, updates, stopped, feed));
+    let task = tokio::spawn(run(storage, channel, updates, stopped, feed));
     Worker { stop, task }
 }
 
@@ -86,24 +87,39 @@ struct Recorder {
     chat: Option<chat::Capture>,
     live: Broadcast,
     _lease: File,
+    reservation: Arc<Reservation>,
 }
 
 impl Recorder {
-    async fn close(active: &mut Option<Self>) {
+    async fn close(active: &mut Option<Self>, completed: bool) {
         if let Some(recorder) = active.take() {
             tokio::join!(recorder.capture.stop(), async {
                 if let Some(chat) = recorder.chat {
                     chat.stop().await;
                 }
             });
+            if completed {
+                let reservation = recorder.reservation;
+                if tokio::task::spawn_blocking(move || reservation.finish())
+                    .await
+                    .is_err()
+                {
+                    eprintln!("ephemerad: could not record end of broadcast");
+                }
+            }
         }
     }
 
-    fn video(journal: Journal, channel: &str, updates: &watch::Sender<Snapshot>) -> Capture {
+    fn video(
+        journal: Journal,
+        reservation: Arc<Reservation>,
+        channel: &str,
+        updates: &watch::Sender<Snapshot>,
+    ) -> Capture {
         let channel = channel.to_owned();
         let updates = updates.clone();
         let id = journal.recording().broadcast.id.clone();
-        Capture::start(journal, move |status| {
+        Capture::start(journal, reservation, move |status| {
             updates.send_if_modified(|view| {
                 let Some(row) = view.get_mut(&channel) else {
                     return false;
@@ -119,20 +135,20 @@ impl Recorder {
 
     async fn attach<'a>(
         active: &'a mut Option<Self>,
-        root: &Path,
+        storage: &Arc<Storage>,
         live: Broadcast,
         channel: &str,
         updates: &watch::Sender<Snapshot>,
         feed: &impl Feed,
     ) -> Result<&'a mut Self, SubscriptionError> {
         if active.as_ref().is_some_and(|r| r.live.id != live.id) {
-            Self::close(active).await;
+            Self::close(active, true).await;
         }
         let identity = BroadcastId {
             platform: "kick".into(),
             id: live.id.clone(),
         };
-        let directory = root.join("kick").join(&live.id);
+        let directory = storage.root.join("kick").join(&live.id);
         let recorder = match active {
             Some(recorder) => {
                 recorder.live = recorder
@@ -153,7 +169,8 @@ impl Recorder {
                             .and_then(|row| row.capture.take())
                             .is_some()
                     });
-                    recorder.capture = Self::video(journal, channel, updates);
+                    recorder.capture =
+                        Self::video(journal, recorder.reservation.clone(), channel, updates);
                 }
                 recorder
             }
@@ -162,10 +179,18 @@ impl Recorder {
                 let id = identity.clone();
                 let start = live.start_utc_us;
                 let slug = channel.to_owned();
-                let (journal, lease) =
-                    tokio::task::spawn_blocking(move || Self::open(&path, id, start, &slug))
-                        .await
-                        .map_err(|_| SubscriptionError::Storage)??;
+                let storage = storage.clone();
+                let (journal, lease, reservation) = tokio::task::spawn_blocking(move || {
+                    if start.is_none() && !path.join("journal.sqlite3").is_file() {
+                        return Err(SubscriptionError::Platform);
+                    }
+                    let reservation = storage.admit(&slug, &id.id)?;
+                    let (journal, lease) = Self::open(&path, id, start, &slug, &reservation)?;
+                    reservation.resumed();
+                    Ok::<_, SubscriptionError>((journal, lease, reservation))
+                })
+                .await
+                .map_err(|_| SubscriptionError::Storage)??;
                 updates.send_modify(|view| {
                     if let Some(row) = view.get_mut(channel) {
                         row.broadcast_id = Some(live.id.clone());
@@ -181,7 +206,8 @@ impl Recorder {
                     }
                 });
                 active.insert(Self {
-                    capture: Self::video(journal, channel, updates),
+                    capture: Self::video(journal, reservation.clone(), channel, updates),
+                    reservation,
                     chat: None,
                     live,
                     _lease: lease,
@@ -201,6 +227,7 @@ impl Recorder {
                 service,
                 directory,
                 identity,
+                recorder.reservation.clone(),
                 recorder.live.channel_id,
                 room,
                 move |status| {
@@ -221,8 +248,9 @@ impl Recorder {
         identity: BroadcastId,
         start: Option<i64>,
         channel: &str,
+        reservation: &Reservation,
     ) -> Result<(Journal, File), SubscriptionError> {
-        fs::create_dir_all(directory).map_err(|_| SubscriptionError::Storage)?;
+        fs::create_dir_all(directory).map_err(|e| reservation.error(&e))?;
         let lease = File::open(directory).map_err(|_| SubscriptionError::Storage)?;
         lease.try_lock().map_err(|_| SubscriptionError::Storage)?;
         let journal = match Journal::open(directory, &identity) {
@@ -237,17 +265,17 @@ impl Recorder {
                     capture_start_utc_us: Timestamp::now().as_microsecond(),
                 },
             )
-            .map_err(|_| SubscriptionError::Storage)?,
+            .map_err(|e| reservation.error(&*e))?,
         };
         journal
             .observe_channel(channel)
-            .map_err(|_| SubscriptionError::Storage)?;
+            .map_err(|e| reservation.error(&*e))?;
         Ok((journal, lease))
     }
 }
 
 async fn run(
-    directory: PathBuf,
+    storage: Arc<Storage>,
     channel: String,
     updates: watch::Sender<Snapshot>,
     mut stopped: oneshot::Receiver<()>,
@@ -266,12 +294,13 @@ async fn run(
         let result = match observation {
             Err(error) => Err(error),
             Ok(None) => {
-                Recorder::close(&mut active).await;
+                Recorder::close(&mut active, true).await;
+                storage.end_interruption(&channel, None);
                 Ok(SubscriptionStatus::Offline)
             }
             Ok(Some(live)) => {
-                match Recorder::attach(&mut active, &directory, live, &channel, &updates, &feed)
-                    .await
+                storage.end_interruption(&channel, Some(&live.id));
+                match Recorder::attach(&mut active, &storage, live, &channel, &updates, &feed).await
                 {
                     Err(error) => Err(error),
                     Ok(recorder) => tokio::select! {
@@ -293,6 +322,11 @@ async fn run(
                 retry = FIRST_RETRY_SECONDS;
                 (status, None, POLL_SECONDS)
             }
+            Err(SubscriptionError::Space) => (
+                SubscriptionStatus::Retrying,
+                Some(SubscriptionError::Space),
+                FIRST_RETRY_SECONDS,
+            ),
             Err(error) => {
                 let delay = retry;
                 retry = (retry * 2).min(MAX_RETRY_SECONDS);
@@ -344,5 +378,6 @@ async fn run(
             _ = deadline => {}
         }
     }
-    Recorder::close(&mut active).await;
+    Recorder::close(&mut active, false).await;
+    storage.end_interruption(&channel, None);
 }

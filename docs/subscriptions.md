@@ -4,7 +4,7 @@ The daemon monitors public Kick channels while it runs, including when
 no client is open. A live session [saves original media](capture.md) at
 the highest available resolution and frame rate. It also [archives public
 chat](chat.md) independently of media availability. Enabled subscriptions
-resume automatically. Monitor free space while recording.
+resume automatically. [Storage checks](storage.md) run before and during capture.
 
 ## Control the daemon
 
@@ -32,6 +32,7 @@ Content-Length: 30
 | `PATCH /subscriptions/kick/xqc` | Send `{"enabled":false}` to stop or `{"enabled":true}` to resume. |
 | `DELETE /subscriptions/kick/xqc` | Stops monitoring, removes the subscription and returns 204. Existing recordings remain on disk. |
 | `GET /events` | Opens a server-sent event stream with an immediate snapshot and subsequent changes. |
+| `GET /storage` | Reports space forecasts, retention, protection reasons and missed capture intervals. |
 | `GET /recordings` | Lists growing and completed recordings, including those from removed subscriptions. |
 | `POST /recordings/kick/{broadcast_id}/playback` | Opens a [source playback session](playback.md) with seekable ranges and DASH manifests. |
 | `GET /recordings/kick/{broadcast_id}/chat?start_us=0&end_us=60000000` | Reads the first minute of [chat history](chat.md#read-a-time-range), including moderation events and gaps. |
@@ -63,7 +64,7 @@ data: [{"channel":"xqc","enabled":true,"status":"checking","broadcast_id":null,"
 | `checking` | The first lookup or initial media check is in progress. |
 | `offline` | Kick explicitly reported no livestream for the channel. |
 | `live` | The journal is open and the selected media playlist has live segments. |
-| `retrying` | A lookup, storage operation or media check failed. `error` identifies `platform`, `storage` or `media`. |
+| `retrying` | A lookup, storage operation or media check failed. `error` identifies `platform`, `storage`, `space` or `media`. |
 
 The optional `capture` object reports verified bytes, fragment counts,
 unresolved time and audio availability. See [capture status](capture.md#capture-status).
@@ -80,7 +81,7 @@ failure can prompt a new lookup after five seconds. The recorder keeps
 polling usable playlists while waiting for fresh URLs. On lookup failure the
 delay starts at 5 seconds, doubles to a maximum of 300 seconds and
 resets after a successful check. `retry_after_seconds` gives the scheduled
-delay for a failed check. A failed lookup keeps any active broadcast ID.
+delay for a failed check. Low space retries every five seconds. A failed lookup keeps any active broadcast ID.
 An explicit offline response releases the session.
 
 ## Persistence and restart

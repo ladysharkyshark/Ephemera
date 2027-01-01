@@ -62,7 +62,12 @@ async fn edits_stop_pending_lookups_before_acknowledgement() {
     let dir = tempdir().unwrap();
     let (send, mut polls) = mpsc::unbounded_channel();
     let (stop, stopped) = oneshot::channel();
-    let (app, manage) = open(dir.path().into(), Script(send), stopped).unwrap();
+    let (app, manage) = open(
+        crate::storage::Storage::fixture(dir.path()),
+        Script(send),
+        stopped,
+    )
+    .unwrap();
     let manager = tokio::spawn(manage);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -136,7 +141,12 @@ async fn restart_while_live_reopens_the_journal_without_a_connected_client() {
     for _ in 0..2 {
         let (send, mut polls) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
-        let (app, manage) = open(dir.path().into(), Script(send), stopped).unwrap();
+        let (app, manage) = open(
+            crate::storage::Storage::fixture(dir.path()),
+            Script(send),
+            stopped,
+        )
+        .unwrap();
         let manager = tokio::spawn(manage);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -200,13 +210,18 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     fs::create_dir_all(&foreign).unwrap();
     File::create_new(fresh.join("journal.sqlite3")).unwrap();
     let db = rusqlite::Connection::open(foreign.join("journal.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 5).unwrap();
+    db.pragma_update(None, "user_version", 6).unwrap();
     let (send, mut polls) = mpsc::unbounded_channel();
     let (updates, view) = watch::channel(Snapshot::from([(
         "example".into(),
         initial("example", true),
     )]));
-    let worker = monitor::start("example".into(), dir.path().into(), Script(send), updates);
+    let worker = monitor::start(
+        "example".into(),
+        crate::storage::Storage::fixture(dir.path()),
+        Script(send),
+        updates,
+    );
     assert!(polls.recv().await.unwrap().send(live("new")).is_ok());
     let change = polls.recv().await.unwrap();
     assert_eq!(view.borrow()["example"].status, SubscriptionStatus::Live);
@@ -220,7 +235,7 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     worker.stop().await;
 }
@@ -235,14 +250,19 @@ async fn a_second_channel_cannot_start_another_recorder_for_the_same_id() {
     ]));
     let first = monitor::start(
         "first".into(),
-        dir.path().into(),
+        crate::storage::Storage::fixture(dir.path()),
         Script(send.clone()),
         updates.clone(),
     );
     assert!(polls.recv().await.unwrap().send(live("same")).is_ok());
     let first_poll = polls.recv().await.unwrap();
     assert_eq!(view.borrow()["first"].status, SubscriptionStatus::Live);
-    let second = monitor::start("second".into(), dir.path().into(), Script(send), updates);
+    let second = monitor::start(
+        "second".into(),
+        crate::storage::Storage::fixture(dir.path()),
+        Script(send),
+        updates,
+    );
     assert!(polls.recv().await.unwrap().send(live("same")).is_ok());
     let retry = polls.recv().await.unwrap();
     assert_eq!(view.borrow()["second"].status, SubscriptionStatus::Retrying);
@@ -263,7 +283,12 @@ async fn polling_backs_off_to_a_limit_and_resets_after_success() {
         "example".into(),
         initial("example", true),
     )]));
-    let worker = monitor::start("example".into(), dir.path().into(), Script(send), updates);
+    let worker = monitor::start(
+        "example".into(),
+        crate::storage::Storage::fixture(dir.path()),
+        Script(send),
+        updates,
+    );
     let mut request = polls.recv().await.unwrap();
     for seconds in [5, 10, 20, 40, 80, 160, 300, 300, 15, 5] {
         let started = Instant::now();
@@ -299,7 +324,12 @@ async fn duplicate_live_outage_reconnect_and_rollover_share_only_the_right_journ
         "example".into(),
         initial("example", true),
     )]));
-    let worker = monitor::start("example".into(), dir.path().into(), Script(send), updates);
+    let worker = monitor::start(
+        "example".into(),
+        crate::storage::Storage::fixture(dir.path()),
+        Script(send),
+        updates,
+    );
     let first = dir.path().join("kick/first");
     let mut request = polls.recv().await.unwrap();
     assert!(request.send(live("first")).is_ok());
@@ -359,5 +389,106 @@ async fn duplicate_live_outage_reconnect_and_rollover_share_only_the_right_journ
             .unwrap()
             .contains("private")
     );
+    worker.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_pressure_blocks_a_new_broadcast_reports_the_interval_and_recovers() {
+    use crate::storage::Storage;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let dir = tempdir().unwrap();
+    let available = Arc::new(AtomicU64::new(0));
+    let free = available.clone();
+    let mut storage = Storage::fixture(dir.path());
+    Arc::get_mut(&mut storage).unwrap().free = Some(Box::new(move || free.load(Ordering::Relaxed)));
+    let (send, mut polls) = mpsc::unbounded_channel();
+    let (updates, view) = watch::channel(Snapshot::from([(
+        "example".into(),
+        initial("example", true),
+    )]));
+    let worker = monitor::start("example".into(), storage.clone(), Script(send), updates);
+    let mut poll = polls.recv().await.unwrap();
+    for _ in 0..2 {
+        assert!(poll.send(live("incoming")).is_ok());
+        poll = polls.recv().await.unwrap();
+        assert_eq!(
+            view.borrow()["example"].error,
+            Some(SubscriptionError::Space)
+        );
+        assert!(!dir.path().join("kick/incoming").exists());
+        let status = storage.status().unwrap();
+        assert_eq!(status.interruptions.len(), 1);
+        assert_eq!(status.waiting_bytes, 3_600_000_000);
+        assert_eq!(status.interruptions[0].broadcast_id, "incoming");
+        assert_eq!(status.interruptions[0].end_utc_us, None);
+    }
+    available.store(10_000_000_000, Ordering::Relaxed);
+    assert!(poll.send(live("incoming")).is_ok());
+    let poll = polls.recv().await.unwrap();
+    assert_eq!(view.borrow()["example"].status, SubscriptionStatus::Live);
+    let status = storage.status().unwrap();
+    let missed = &status.interruptions[0];
+    assert!(missed.end_utc_us.unwrap() >= missed.start_utc_us);
+    assert!(status.active_bytes > 0);
+    assert_eq!(status.completed_bytes, 0);
+    assert_eq!(status.filesystems[0].forecast_bytes, 3_600_000_000);
+    assert!(poll.send(Ok(None)).is_ok());
+    let poll = polls.recv().await.unwrap();
+    let status = storage.status().unwrap();
+    assert_eq!(status.active_bytes, 0);
+    assert!(status.completed_bytes > 0);
+    assert_eq!(status.filesystems[0].forecast_bytes, 0);
+    assert!(poll.send(live("incoming")).is_ok());
+    let _next = polls.recv().await.unwrap();
+    worker.stop().await;
+    // Reopening cleared the completion marker. A shutdown is not an end.
+    let restarted = Storage::fixture(dir.path()).status().unwrap();
+    assert!(restarted.backlog_bytes > 0);
+    assert_eq!(restarted.completed_bytes, 0);
+    assert_eq!(restarted.recordings[0].completed_utc_us, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_makes_room_before_the_next_journal_is_created() {
+    use crate::storage::{Policy, Storage};
+    use ephemera_api::storage::Retention;
+    use std::sync::Arc;
+    let dir = tempdir().unwrap();
+    let first = dir.path().join("kick/first");
+    let second = dir.path().join("kick/second");
+    let path = first.clone();
+    let mut storage = Storage::new(
+        dir.path().into(),
+        Policy {
+            retention: Retention::DeleteOldest,
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    Arc::get_mut(&mut storage).unwrap().free =
+        Some(Box::new(
+            move || {
+                if path.exists() { 0 } else { 9_000_000_000 }
+            },
+        ));
+    let (send, mut polls) = mpsc::unbounded_channel();
+    let (updates, view) = watch::channel(Snapshot::from([(
+        "example".into(),
+        initial("example", true),
+    )]));
+    let worker = monitor::start("example".into(), storage.clone(), Script(send), updates);
+    let poll = polls.recv().await.unwrap();
+    assert!(poll.send(live("first")).is_ok());
+    let poll = polls.recv().await.unwrap();
+    assert!(first.exists() && !second.exists());
+    assert!(poll.send(live("second")).is_ok());
+    let _next = polls.recv().await.unwrap();
+    assert_eq!(view.borrow()["example"].status, SubscriptionStatus::Live);
+    assert!(!first.exists() && second.join("journal.sqlite3").exists());
+    assert!(storage.status().unwrap().interruptions.is_empty());
     worker.stop().await;
 }

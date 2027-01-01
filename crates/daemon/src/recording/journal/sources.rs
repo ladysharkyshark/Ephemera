@@ -38,10 +38,9 @@ pub(super) struct Entry {
 
 impl Entry {
     fn path(&self, directory: &Path) -> Result<PathBuf> {
-        validate_label(&self.track)?;
         Ok(directory
             .join("source")
-            .join(format!("{}-{}.ts", self.track, self.start)))
+            .join(file_name(&self.track, self.start)?))
     }
 
     fn matches(&self, path: &Path) -> Result<bool> {
@@ -68,6 +67,11 @@ impl Entry {
         }
         Ok(hash.finalize()[..] == self.digest)
     }
+}
+
+pub(super) fn file_name(track: &str, start: i64) -> Result<String> {
+    validate_label(track)?;
+    Ok(format!("{track}-{start}.ts"))
 }
 
 impl Journal {
@@ -163,11 +167,21 @@ impl Journal {
         let mut status = CaptureStatus::default();
         let mut totals = self.db.prepare(
             "SELECT track, unavailable, fragments, stored_bytes,
-                    coalesce(last_us - first_us, 0) - captured_us FROM source_windows",
+                    coalesce(last_us - first_us, 0) - captured_us, captured_us FROM source_windows",
         )?;
         let mut rows = totals.query([])?;
         while let Some(row) = rows.next()? {
-            status.stored_bytes += row.get::<_, i64>(3)?;
+            let bytes = row.get::<_, i64>(3)?;
+            status.stored_bytes += bytes;
+            // A single large keyframe and an untrusted BANDWIDTH declaration
+            // must not drive eviction. Measure each independent playlist.
+            let duration = row.get::<_, i64>(5)?;
+            if duration >= 30_000_000 {
+                let rate = i128::from(bytes) * 1_000_000 / i128::from(duration);
+                status.media_bytes_per_second = status
+                    .media_bytes_per_second
+                    .saturating_add(rate.try_into()?);
+            }
             if row.get_ref(0)?.as_str()? == "video" {
                 status.video_fragments = row.get(2)?;
                 status.video_gap_us = row.get(4)?;
