@@ -18,6 +18,22 @@ for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_A
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    # Reject invalid discovery inputs before attempting any platform request.
+    channel = "https://kick.com/example"
+    for args, value, expected in [
+        ([channel + "?private"], "", "channel slug"),
+        ([channel, "--verify-hd"], "", "--cookie-stdin"),
+        ([channel, "--cookie-stdin"], "", "cookie value"),
+        ([channel, "--cookie-stdin"], "example=private\nsecond=value", "cookie value"),
+    ]:
+        result = subprocess.run(
+            [binary, "--probe-kick", *args], cwd=root, env=env, input=value,
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        assert result.returncode == 1 and expected in result.stderr, result
+        assert not result.stdout and "private" not in result.stderr, result
+    assert not list(root.iterdir()), "failed probe left files"
+
     config = root / "config" / "ephemera.toml"
     config.parent.mkdir()
     archive = config.parent / "recordings"

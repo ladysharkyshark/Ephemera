@@ -6,3 +6,5 @@
 build/
 /local.properties
 /signing-key*.jks
+/logs/
+*.har

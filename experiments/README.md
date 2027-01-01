@@ -72,3 +72,45 @@ The pinned remux run also delivered all 720 frames, with 26.8 ms near the switch
 The [Nix measurements](nix-results.txt) used GStreamer 1.28.9, FFmpeg 9.1 and Rust 1.100.1. Codex CLI 0.180.0 launched with `codex --version`. The cloud had no system Nix store. We used a temporary relocated store with PRoot and passed its physical Rust sysroot to rustc because the virtual path failed standard-library discovery. This workaround is specific to the test host. Use the ordinary commands above on NixOS. PRoot introduces timing overhead, so compare frame counts and completion before interpreting latency differences across hosts.
 
 On both GStreamer versions the explicit timeline case with eight initial segments ended at 144 of 360 frames. The final command in the playback list intentionally reproduces this failure and exits 1 on incomplete output. The constant-duration cases completed on both versions, with timing outliers. The archive check passed on both FFmpeg versions.
+
+## Kick discovery (#3)
+
+See [Kick discovery and source selection](../docs/kick.md) for the native
+daemon probe, viewer session renewal, observed quality changes and VOD
+evidence. The following diagnostics run independently of the daemon.
+
+### Inspect a capture offline
+
+```sh
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py experiments/fixtures/kick.json
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py --frames logs/*.har
+```
+
+The [synthetic fixture](fixtures/kick.json) should show matching broadcast
+IDs, one master, a 1080p media playlist with one segment and an offline
+channel. The [inspector](kick.py) assumes chronological entries and resolves
+relative HLS paths. Incomplete captures can leave entries unmatched. It
+never replays a request from a file. Treat HARs as credentials and keep them
+local in ignored `logs/`. Never attach a raw capture to a report.
+
+With `--frames`, ffprobe reads the captured HTTP 200 MPEG-TS bodies through
+stdin. The report includes decoded frame dimensions, rates and zero padding.
+For overlapping VOD variants it compares single-track AAC packets at the same
+program date and presentation timestamp, skipping each body's first and last
+packets. It prints counts and omits the packet hashes. A partial body can
+establish dimensions without establishing playback of a complete segment.
+
+### Compare public clients
+
+```sh
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick.py --public xqc
+nix develop --quiet --no-update-lock-file .#kick --command python3 experiments/kick_browser.py xqc anythingelse
+```
+
+Choose a currently live channel and an offline control. The first command
+makes four anonymous GET requests without following redirects. The
+[Firefox probe](kick_browser.py) uses Marionette in a disposable, signed-out
+headless profile. It requests muted playback if paused on a matched broadcast
+and leaves the quality and trial controls alone. Timings start after Firefox
+acknowledges navigation. Counts include dropped frames. A missing Resource
+Timing entry or an idle video element cannot establish offline status.
