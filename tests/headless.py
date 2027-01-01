@@ -22,7 +22,9 @@ with tempfile.TemporaryDirectory() as tmp:
     channel = "https://kick.com/example"
     for args, value, expected in [
         ([channel + "?private"], "", "channel slug"),
-        ([channel, "--verify-hd"], "", "--cookie-stdin"),
+        ([channel, "--verify-hd", "--verify-hd"], "", "expected --probe-kick"),
+        ([channel, "--verify-hd", "--cookie-stdin"], "", "cookie value"),
+        ([channel, "--cookie-stdin", "--verify-hd"], "", "cookie value"),
         ([channel, "--cookie-stdin"], "", "cookie value"),
         ([channel, "--cookie-stdin"], "example=private\nsecond=value", "cookie value"),
     ]:

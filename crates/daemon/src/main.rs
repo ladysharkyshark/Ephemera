@@ -58,7 +58,7 @@ async fn main() -> ExitCode {
         }
         [path] if path != "--probe-kick" => run(Path::new(path)).await,
         _ => Err(
-            "usage: ephemerad <config.toml> | --probe-kick <channel-url> [--cookie-stdin [--verify-hd]]"
+            "usage: ephemerad <config.toml> | --probe-kick <channel-url> [--cookie-stdin] [--verify-hd]"
                 .into(),
         ),
     };
