@@ -14,7 +14,7 @@
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = (with pkgs; [
           python
-          codex git rustc cargo rustfmt clippy pkg-config ffmpeg-full ruff
+          codex git coreutils rustc cargo rustfmt clippy pkg-config ffmpeg-full ruff
           gobject-introspection
         ]) ++ plugins;
         PYTHONPATH = "${python}/${pkgs.python3.sitePackages}";

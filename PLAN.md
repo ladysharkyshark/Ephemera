@@ -73,4 +73,6 @@ Both mixed-codec HLS directions failed. Even same-codec HLS delivered four secon
 
 ### Growing DASH and archive append
 
-The [growing playback trials](experiments/README.md) exposed early EOS with an explicit segment timeline and a roughly half-second stall with constant durations at 1.5×. More starting headroom helped. Retain DASH as a candidate and test sustained live playback, refresh behavior and rate changes before choosing the transport. The Rust fixture recovered an interrupted append and finalized a single-track AV1 file without rewriting its clusters. Audio and safe recovery during header updates remain open.
+The [catch-up probe](experiments/README.md#catch-up-and-container-conversion) now plays a synthetic AV1 MKV prefix and H.264 transport stream tail with AAC through DASH on GStreamer 1.26.2 and 1.28.9. It rewinds, crosses the codec switch, changes from 1.5× to 1× near live and reaches EOS with all 720 frames. The working configuration uses constant segment durations and updates the live period duration explicitly. The timeline alternative still ends early. This workaround needs interoperability checks and the measured callback gaps preclude a smoothness claim.
+
+The Rust append experiment recovered an interrupted AV1 and AAC recording with all decoded audio samples matching the AAC reference. Next connect the writer to on-demand fragment delivery and test actual Wayland output. Keep arbitrary segment lengths, multiple audio tracks and interrupted header patching open.

@@ -17,7 +17,7 @@ rustc experiments/archive.rs -o "${TMPDIR:-/tmp}/ephemera-archive"
 
 ## Growing DASH with AAC
 
-The [probe](dvr.py) generates 15 segments of 960 ms. Each carries 24 numbered frames and 45 AAC packets per track. A continuous 48 kHz test tone is encoded once and split on packet boundaries. Independent fMP4 video periods switch from AV1 to H.264 at frame 120 (4.8 s). The control uses two H.264 periods. Segment availability follows wall time even though the fixture is pregenerated. The server rejects premature tail requests and turns the dynamic manifest into a static one after segment 15.
+By default the [probe](dvr.py) generates 15 segments of 960 ms. Each carries 24 numbered frames and 45 AAC packets per track. A continuous 48 kHz test tone is encoded once and split on packet boundaries. Independent fMP4 video periods switch from AV1 to H.264 at frame 120 (4.8 s). The control uses two H.264 periods. Segment availability follows wall time even though the fixture is pregenerated. The server rejects premature tail requests and turns the dynamic manifest into a static one after segment 15.
 
 The viewer joins after eight segments by default, prerolls, seeks to zero at the requested rate, and plays through EOS with scaletempo and synchronized fake sinks. The default growing tail uses SegmentTimeline. The duration variant uses a constant-duration SegmentTemplate for the tail. The probe requires a successful seek, no early requests, a complete manifest, 360 ordered frame IDs, approximate audio duration and EOS. Timing outliers are reported separately. A successful exit alone does not imply smooth playback.
 
@@ -38,17 +38,36 @@ The viewer joins after eight segments by default, prerolls, seeks to zero at the
 
 The two large duration stalls occurred at frame 238 with corresponding audio delays. The same-codec control also stalled, at frame 192. Increasing initial headroom helped in these trials. No early HTTP requests were observed. The results warrant investigating manifest refresh and scheduling independently of decoder reconfiguration. These few runs cannot establish a safe minimum delay.
 
-Use duration templates as the next baseline for regularly spaced fragments. Real broadcasts may have variable GOP lengths. Record request times, queue depth, decoder output and running time around refreshes before choosing a production format. Test a longer tail that remains live when the viewer catches up and reduce speed to 1×. Then repeat with actual source and archive repackaging, multiple tracks, seeks, Wayland rendering and hardware decoding. Buffer durations alone do not prove sample continuity, pitch quality or lip sync.
+## Catch-up and container conversion
 
-## Interrupted archive append
+From the repository root, run the following in `nix develop`. The full test pre-generates media and then takes about 25 seconds of playback. The timeout is a guard against a hung pipeline.
 
-The [Rust fixture](archive.rs) captures one second of FFmpeg output at a time in memory. Each independent SVT-AV1 job must emit a compatible single video track and one finite cluster starting at zero. It checks the track configuration apart from the generated UID, replaces the cluster timestamp, and writes the cluster once to the output. Each durable commit advances a synced checkpoint via rename.
+```sh
+timeout 90 python3 experiments/dvr.py --duration --bound --catch-up --remux --trace
+```
 
-The first child exits halfway through the second cluster. A new child truncates to the journal position and resumes. It appends cues and a JSON attachment, patches the reserved header with SeekHead and Info, then runs FFprobe and FFmpeg. The parent verifies the full PTS sequence, successful seek command and byte-exact attachment extraction.
+The 28.8-second broadcast has 30 segments. Join at segment eight and rewind. The first 120 frames come from an AV1 MKV, followed by 600 from an H.264 transport stream. FFmpeg copies both into fMP4 with AAC. The probe preserves the actual archive timeline because millisecond MKV rounding can affect audio segment durations. It sets MP4 track tags for the TS input. The two files model the storage formats, but this test still pregenerates DASH fragments. It does not read from the Rust writer or package responses on demand.
 
-[Measured output](archive-results.txt) records logical bytes sent to the file. The 512-byte header patch and 306-byte tail exclude filesystem overhead and checkpoint writes. The probe exercises process interruption only. It does not implement arbitrary MKV input, multi-cluster jobs, audio muxing, power loss, or recovery from interruption during header patching. Before production use, verify cues against actual random-access decoding and fault-test each commit and finalization step.
+The probe decodes a ten-bit ID from every frame. At roughly four seconds behind the simulated broadcast clock it seeks to the next numbered frame at 1× using FLUSH and ACCURATE. One playbin3 instance follows the growing presentation through finalization. Production should use the playback clock and actual frame timestamps. The probe checks ordered IDs, a successful seek, EOS, total audio buffer duration within 100 ms of the rate-adjusted target, and no premature tail requests. Compare callback gaps separately. The fake sinks cannot establish audible continuity or display smoothness.
+
+### What changed
+
+- In the original constant-duration run, tail requests stopped after five segments (4.8 s) even though the MPD kept growing. GStreamer logged live playlist EOS and waited for updates until the static MPD arrived. The [1.26.2 period parser](https://github.com/GStreamer/gstreamer/blob/1.26.2/subprojects/gst-plugins-good/ext/adaptivedemux2/dash/gstmpdclient.c#L1266-L1426) initializes the duration before the loop and can retain the preceding duration for the open final period. That matches the cutoff. This is a working explanation, not a verified upstream fix.
+- `--duration --bound` advertises fixed-length tail segments and explicitly sets the last period's duration to the available length on each refresh. This workaround is specific to our prototype. Validate manifest conformance and other players before adopting changing period durations. Do not extend a period past available media. The explicit timeline variant still stopped after 144 frames even with `--bound --expand` (one S per fragment).
+- An instant rate change returned success but produced just 19.17 s of audio buffer duration for about 24.74 s of video playback. The accurate rate seek brought audio duration back in line. This can refetch segments, so keep session leases through the seek.
+- Three consecutive Debian catch-up runs without container conversion delivered all 720 IDs. The largest video intervals near the codec transition were 27.6, 46.8 and 27.3 ms. Whole-run gaps reached 165.2 ms. The Debian remux run delivered every ID and had a 26.8 ms switch window maximum and 138.5 ms overall maximum. Inspect [the traces](catch-up-results.txt) for timing and request order. These are functional passes only. Check decoder queues and compositor presentation on real hardware before claiming stall-free playback.
+
+## Interrupted archive append with AAC
+
+The [Rust fixture](archive.rs) now generates three 960 ms source intervals. Each contains 24 video frames and 45 AAC packets. A continuous synthetic 48 kHz mono source is split at packet boundaries after removing its priming packet. The source M4A fixtures carry AAC configuration before FFmpeg emits the streaming MKV header. Frame-index trimming and resetting video PTS avoids the one-frame shift observed with input seeking. Each independent SVT-AV1 job copies audio and sends its MKV through stdout. One job fits in memory. The writer compares both track configurations except generated UIDs, rebases each finite cluster timestamp and cues the first video keyframe per job. FFmpeg 9.1 produced multiple clusters in this test.
+
+The first child exits midway through a cluster on job two. The second child truncates to the synced checkpoint and resumes. It appends cues and a JSON attachment, patches the reserved header, then the parent validates 72 video timestamps, 135 rounded audio timestamps, a seek command and the extracted attachment. All 138,240 decoded PCM samples must match a continuous decode of the same AAC packets byte for byte. This comparison is against the encoded source, not the pre-encode sine wave.
+
+[Updated measurements](av-results.txt) show a 512-byte header patch and 306-byte tail on both FFmpeg versions. These are logical writes excluding checkpoint and filesystem overhead. [Earlier measurements](archive-results.txt) cover video alone. Arbitrary inputs, multiple audio tracks, unaligned boundaries, power loss and interruption during header patching are still untested.
 
 ## Pinned shell check
+
+The pinned remux run also delivered all 720 frames, with 26.8 ms near the switch and a 183.1 ms maximum video gap at frame 565.
 
 The [Nix measurements](nix-results.txt) used GStreamer 1.28.9, FFmpeg 9.1 and Rust 1.100.1. Codex CLI 0.180.0 launched with `codex --version`. The cloud had no system Nix store. We used a temporary relocated store with PRoot and passed its physical Rust sysroot to rustc because the virtual path failed standard-library discovery. This workaround is specific to the test host. Use the ordinary commands above on NixOS. PRoot introduces timing overhead, so compare frame counts and completion before interpreting latency differences across hosts.
 

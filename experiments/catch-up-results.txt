@@ -1,0 +1,139 @@
+Debian: duration with explicit bound, three catch-up runs
+request /1-0-1.m4s available 8 elapsed 0.059
+request /1-0-2.m4s available 8 elapsed 0.063
+request /1-0-3.m4s available 8 elapsed 0.192
+request /1-0-1.m4s available 8 elapsed 0.268
+request /1-0-2.m4s available 8 elapsed 0.271
+request /1-0-3.m4s available 8 elapsed 0.274
+request /1-0-4.m4s available 9 elapsed 1.146
+request /1-0-5.m4s available 10 elapsed 2.11
+request /1-0-6.m4s available 11 elapsed 3.092
+request /1-0-7.m4s available 12 elapsed 4.056
+request /1-0-8.m4s available 13 elapsed 5.076
+request /1-0-9.m4s available 14 elapsed 5.946
+request /1-0-10.m4s available 15 elapsed 7.07
+request /1-0-11.m4s available 16 elapsed 8.071
+return to 1x True at 11.84 lag 3.997
+request /1-0-8.m4s available 16 elapsed 8.168
+request /1-0-9.m4s available 16 elapsed 8.17
+request /1-0-10.m4s available 16 elapsed 8.175
+request /1-0-11.m4s available 16 elapsed 8.184
+request /1-0-12.m4s available 17 elapsed 9.07
+request /1-0-13.m4s available 18 elapsed 10.07
+request /1-0-14.m4s available 19 elapsed 10.747
+request /1-0-15.m4s available 20 elapsed 11.706
+request /1-0-16.m4s available 21 elapsed 12.669
+request /1-0-17.m4s available 22 elapsed 13.625
+request /1-0-18.m4s available 23 elapsed 14.586
+request /1-0-19.m4s available 24 elapsed 15.579
+request /1-0-20.m4s available 25 elapsed 16.588
+request /1-0-21.m4s available 26 elapsed 17.59
+request /1-0-22.m4s available 27 elapsed 18.594
+request /1-0-23.m4s available 28 elapsed 19.609
+request /1-0-24.m4s available 29 elapsed 20.61
+request /1-0-25.m4s available 30 elapsed 21.606
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=True, trace=True) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 14, 14, 14, 15, 15, 16, 16, 17, 17, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30] early []
+EOS frames 720 [0, 1, 2] [717, 718, 719] exact True
+video span 24.802 max gap ms 110.5 at frame 201 near switch 27.6
+audio span 24.825 max gap ms 132.8 at frame 201 near switch 47.8
+audio seconds 24.84
+return to 1x True at 12.12 lag 3.988
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=True, trace=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 26, 26, 26, 27, 28, 28, 29, 29, 30] early []
+EOS frames 720 [0, 1, 2] [717, 718, 719] exact True
+video span 24.699 max gap ms 165.2 at frame 521 near switch 46.8
+audio span 24.718 max gap ms 110.1 at frame 521 near switch 48.0
+audio seconds 24.74
+return to 1x True at 12.6 lag 3.994
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=True, trace=False, remux=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 30] early []
+EOS frames 720 [0, 1, 2] [717, 718, 719] exact True
+video span 24.539 max gap ms 127.3 at frame 76 near switch 27.3
+audio span 24.559 max gap ms 96.3 at frame 75 near switch 47.8
+audio seconds 24.59
+Debian: MKV and MPEG-TS remux
+request /1-0-1.m4s available 8 elapsed 0.08
+request /1-0-2.m4s available 8 elapsed 0.151
+request /1-0-1.m4s available 8 elapsed 0.381
+request /1-0-2.m4s available 8 elapsed 0.395
+request /1-0-3.m4s available 8 elapsed 0.599
+request /1-0-4.m4s available 9 elapsed 1.548
+request /1-0-5.m4s available 10 elapsed 2.509
+request /1-0-6.m4s available 11 elapsed 3.47
+request /1-0-7.m4s available 12 elapsed 4.429
+request /1-0-8.m4s available 13 elapsed 5.391
+request /1-0-9.m4s available 14 elapsed 6.357
+request /1-0-10.m4s available 15 elapsed 7.308
+request /1-0-11.m4s available 16 elapsed 8.27
+return to 1x True at 12.04 lag 3.983
+request /1-0-8.m4s available 16 elapsed 8.363
+request /1-0-9.m4s available 16 elapsed 8.369
+request /1-0-10.m4s available 16 elapsed 8.375
+request /1-0-11.m4s available 16 elapsed 8.378
+request /1-0-12.m4s available 17 elapsed 9.229
+request /1-0-13.m4s available 18 elapsed 10.188
+request /1-0-14.m4s available 19 elapsed 11.147
+request /1-0-15.m4s available 20 elapsed 12.111
+request /1-0-16.m4s available 21 elapsed 13.072
+request /1-0-17.m4s available 22 elapsed 14.028
+request /1-0-18.m4s available 23 elapsed 14.995
+request /1-0-19.m4s available 24 elapsed 15.947
+request /1-0-20.m4s available 25 elapsed 16.92
+request /1-0-21.m4s available 26 elapsed 17.868
+request /1-0-22.m4s available 27 elapsed 18.828
+request /1-0-23.m4s available 28 elapsed 19.788
+request /1-0-24.m4s available 29 elapsed 20.748
+request /1-0-25.m4s available 30 elapsed 21.205
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=True, trace=True, remux=True) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 30] early []
+EOS frames 720 [0, 1, 2] [717, 718, 719] exact True
+video span 24.736 max gap ms 138.5 at frame 409 near switch 26.8
+audio span 24.754 max gap ms 88.2 at frame 408 near switch 48.0
+audio seconds 24.76
+Nix: MKV and MPEG-TS remux
+request /1-0-1.m4s available 8 elapsed 0.134
+request /1-0-2.m4s available 8 elapsed 0.157
+request /1-0-1.m4s available 8 elapsed 0.485
+request /1-0-2.m4s available 8 elapsed 0.501
+request /1-0-3.m4s available 8 elapsed 0.724
+request /1-0-4.m4s available 9 elapsed 1.691
+request /1-0-5.m4s available 10 elapsed 2.648
+request /1-0-6.m4s available 11 elapsed 3.602
+request /1-0-7.m4s available 12 elapsed 4.565
+request /1-0-8.m4s available 13 elapsed 5.523
+request /1-0-9.m4s available 14 elapsed 6.485
+request /1-0-10.m4s available 15 elapsed 7.442
+request /1-0-11.m4s available 16 elapsed 8.411
+return to 1x True at 12.4 lag 3.996
+request /1-0-8.m4s available 17 elapsed 8.746
+request /1-0-9.m4s available 17 elapsed 8.794
+request /1-0-10.m4s available 17 elapsed 8.848
+request /1-0-11.m4s available 17 elapsed 8.913
+request /1-0-12.m4s available 17 elapsed 9.377
+request /1-0-13.m4s available 18 elapsed 10.365
+request /1-0-14.m4s available 19 elapsed 11.45
+request /1-0-15.m4s available 20 elapsed 12.247
+request /1-0-16.m4s available 21 elapsed 13.206
+request /1-0-17.m4s available 22 elapsed 14.225
+request /1-0-18.m4s available 23 elapsed 15.147
+request /1-0-19.m4s available 24 elapsed 16.106
+request /1-0-20.m4s available 25 elapsed 17.068
+request /1-0-21.m4s available 26 elapsed 18.014
+request /1-0-22.m4s available 27 elapsed 19.175
+request /1-0-23.m4s available 28 elapsed 19.929
+request /1-0-24.m4s available 29 elapsed 20.893
+request /1-0-25.m4s available 30 elapsed 21.233
+GStreamer 1.28.9 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=True, trace=True, remux=True) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 28, 28, 29, 29, 30] early []
+EOS frames 720 [0, 1, 2] [717, 718, 719] exact True
+video span 24.691 max gap ms 183.1 at frame 565 near switch 26.8
+audio span 24.712 max gap ms 191.8 at frame 565 near switch 62.4
+audio seconds 24.67
+Debian: expanded timeline failure and fixed-duration comparison
+GStreamer 1.26.2 Namespace(static=False, duration=False, rate=1.5, initial=8, control=False, bound=True, expand=True, catch_up=False, trace=False) initial -0.0 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 144 [0, 1, 2] [141, 142, 143] exact False
+video span 3.817 max gap ms 83.9 at frame 83 near switch 27.4
+audio span 3.811 max gap ms 52.8 at frame 43 near switch 47.5
+audio seconds 3.81
+incomplete presentation
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False, bound=True, expand=False, catch_up=False, trace=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.565 max gap ms 40.7 at frame 195 near switch 30.6
+audio span 9.552 max gap ms 49.0 at frame 120 near switch 49.0
+audio seconds 9.57

@@ -43,64 +43,102 @@ parser.add_argument(
     help="Segments available when the viewer joins",
 )
 parser.add_argument("--control", action="store_true", help="Use H.264 for both periods")
+parser.add_argument(
+    "--bound",
+    action="store_true",
+    help="Specify the available duration of the live period",
+)
+parser.add_argument(
+    "--expand", action="store_true", help="One timeline entry per segment"
+)
+parser.add_argument(
+    "--catch-up",
+    action="store_true",
+    help="Extend to 30 segments and return to 1x near live",
+)
+parser.add_argument("--trace", action="store_true")
+parser.add_argument(
+    "--remux",
+    action="store_true",
+    help="Pass the prefix through MKV and tail through MPEG-TS before DASH packaging",
+)
 args = parser.parse_args()
+if args.catch_up and (args.static or args.rate != 1.5 or args.initial != 8):
+    parser.error(
+        "Catch-up test requires a growing tail and default rate and initial depth"
+    )
+if args.duration and args.expand:
+    parser.error("Choose one segment addressing mode")
+total = 30 if args.catch_up else 15
+duration = total * step
+expected = list(range(total * 24))
 work = tempfile.TemporaryDirectory()
 os.chdir(work.name)
 
 # Encode once, then split on AAC packet boundaries to avoid a second encoder delay.
 aac = subprocess.check_output(
     ff
-    + ["-f", "lavfi", "-i", "sine=f=625:r=48000:d=15", "-c:a", "aac", "-f", "adts", "-"]
+    + ["-f", "lavfi", "-i", "sine=f=625:r=48000:d=30", "-c:a", "aac", "-f", "adts", "-"]
 )
 packets = []
-while len(packets) < 676:
+while len(packets) < total * 45 + 1:
     assert aac[:1] == b"\xff"
     n = int.from_bytes(aac[3:6], "big") >> 5 & 8191
     packets.append(aac[:n])
     aac = aac[n:]
 root = None
-for i, count in enumerate((5, 10)):
+for i, count in enumerate((5, total - 5)):
     offset = i * 5
     Path("tone.aac").write_bytes(
         b"".join(packets[1 + 45 * offset : 1 + 45 * (offset + count)])
     )
-    # Encode a nine-bit frame ID into large luma blocks.
+    # Encode a ten-bit frame ID into large luma blocks.
     frames = bytearray()
     for frame in range(offset * 24, (offset + count) * 24):
         row = b"".join(
-            bytes([224 if frame >> bit & 1 else 32]) * 32 for bit in range(9)
+            bytes([224 if frame >> bit & 1 else 32]) * 32 for bit in range(10)
         )
-        frames.extend(row * 160 + bytes([128]) * (288 * 80))
+        frames.extend(row * 160 + bytes([128]) * (320 * 80))
     codec = (
         ["libx264", "-bf", "0"]
         if i or args.control
         else ["libaom-av1", "-cpu-used", "8"]
     )
+    encode = ff + [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-s",
+        "320x160",
+        "-r",
+        "25",
+        "-i",
+        "-",
+        "-i",
+        "tone.aac",
+        "-c:v",
+        *codec,
+        "-threads",
+        "2",
+        "-force_key_frames",
+        "expr:gte(n,n_forced*24)",
+        "-g",
+        "24",
+        "-sc_threshold",
+        "0",
+        "-c:a",
+        "copy",
+    ]
+    if args.remux:
+        source = "live.ts" if i else "archive.mkv"
+        subprocess.run(encode + [source], input=frames, check=True)
+        encode = ff + ["-i", source, "-map", "0:v", "-map", "0:a", "-c", "copy"]
+        if i:
+            encode.extend(["-tag:v", "avc1", "-tag:a", "mp4a"])
     subprocess.run(
-        ff
+        encode
         + [
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-s",
-            "288x160",
-            "-r",
-            "25",
-            "-i",
-            "-",
-            "-i",
-            "tone.aac",
-            "-c:v",
-            *codec,
-            "-threads",
-            "2",
-            "-g",
-            "24",
-            "-sc_threshold",
-            "0",
-            "-c:a",
-            "copy",
             "-bsf:a",
             "aac_adtstoasc",
             "-f",
@@ -113,7 +151,7 @@ for i, count in enumerate((5, 10)):
             f"{i}-$RepresentationID$-$Number$.m4s",
             f"{i}.mpd",
         ],
-        input=frames,
+        input=None if args.remux else frames,
         check=True,
     )
     doc = ET.parse(f"{i}.mpd").getroot()
@@ -125,6 +163,10 @@ for i, count in enumerate((5, 10)):
     else:
         root.append(period)
     for timeline in period.findall(".//{*}SegmentTimeline"):
+        if not i:
+            # MKV timebase rounding can change AAC durations. Keep the actual prefix timeline.
+            assert sum(int(entry.get("r", "0")) + 1 for entry in timeline) == count
+            continue
         assert len(timeline) == 1 and int(timeline[0].get("r")) == count - 1, (
             ET.tostring(timeline)
         )
@@ -138,7 +180,7 @@ def stamp(t):
     )
 
 
-root.set("mediaPresentationDuration", "PT14.4S")
+root.set("mediaPresentationDuration", f"PT{duration:.2f}S")
 history = []
 early = []
 lock = threading.Lock()
@@ -154,12 +196,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        available = 15 if args.static else min(15, int((time.time() - start) / step))
+        available = (
+            total if args.static else min(total, int((time.time() - start) / step))
+        )
+        if args.trace and self.path.startswith("/1-0-"):
+            print(
+                "request",
+                self.path,
+                "available",
+                available,
+                "elapsed",
+                round(time.monotonic() - began, 3),
+            )
         if self.path == "/live.mpd":
             with lock:
                 history.append(available)
                 manifest = ET.fromstring(ET.tostring(root))
-                if available < 15:
+                if available < total:
                     del manifest.attrib["mediaPresentationDuration"]
                     manifest.attrib.update(
                         type="dynamic",
@@ -173,6 +226,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         ".//{*}SegmentTimeline"
                     ):
                         timeline[0].set("r", str(available - 6))
+                    if args.bound:
+                        manifest.findall("{*}Period")[1].set(
+                            "duration", f"PT{(available - 5) * step:.2f}S"
+                        )
+                if args.expand:
+                    for timeline in manifest.findall("{*}Period")[1].findall(
+                        ".//{*}SegmentTimeline"
+                    ):
+                        d = timeline[0].get("d")
+                        timeline.clear()
+                        for _ in range(available - 5):
+                            ET.SubElement(timeline, f"{{{ns}}}S", d=d)
                 if args.duration:
                     for template in manifest.findall("{*}Period")[1].findall(
                         ".//{*}SegmentTemplate"
@@ -198,6 +263,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+began = time.monotonic()
 start = time.time() - args.initial * step
 threading.Thread(target=server.serve_forever, daemon=True).start()
 p = Gst.ElementFactory.make("playbin3")
@@ -208,8 +274,8 @@ video, audio = [], []
 def handoff(sink, buf, pad, kind):
     now = time.monotonic()
     if kind == "video":
-        row = buf.extract_dup(0, 288)
-        video.append((now, sum((row[b * 32 + 16] > 128) << b for b in range(9))))
+        row = buf.extract_dup(0, 320)
+        video.append((now, sum((row[b * 32 + 16] > 128) << b for b in range(10))))
     else:
         audio.append((now, buf.duration))
 
@@ -235,8 +301,36 @@ seek = p.seek(
     -1,
 )
 p.set_state(Gst.State.PLAYING)
-msg = bus.timed_pop_filtered(
-    22 * Gst.SECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS
+changed = None
+deadline = time.monotonic() + duration + 10
+msg = None
+while time.monotonic() < deadline:
+    msg = bus.timed_pop_filtered(
+        20 * Gst.MSECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS
+    )
+    if msg:
+        break
+    if args.catch_up and changed is None and video:
+        position = video[-1][1] / 25
+        lag = time.time() - start - position
+        if lag <= 4:
+            changed = position
+            ok = p.seek(
+                1.0,
+                Gst.Format.TIME,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE,
+                Gst.SeekType.SET,
+                (video[-1][1] + 1) * 40000000,
+                Gst.SeekType.NONE,
+                -1,
+            )
+            print("return to 1x", ok, "at", changed, "lag", round(lag, 3))
+            if not ok:
+                break
+target = (
+    duration / args.rate
+    if changed is None
+    else changed / args.rate + duration - changed
 )
 status = (
     "timeout"
@@ -260,7 +354,7 @@ print(
     "early",
     early,
 )
-print(status, "frames", len(ids), ids[:3], ids[-3:], "exact", ids == list(range(360)))
+print(status, "frames", len(ids), ids[:3], ids[-3:], "exact", ids == expected)
 for label, rows in [("video", video), ("audio", audio)]:
     if len(rows) > 1 and 120 in ids:
         edge = video[ids.index(120)][0]
@@ -280,11 +374,12 @@ for label, rows in [("video", video), ("audio", audio)]:
 print("audio seconds", round(sum(d for _, d in audio) / 1e9, 4))
 if (
     status != "EOS"
+    or (args.catch_up and changed is None)
     or not seek
     or early
-    or ids != list(range(360))
-    or abs(sum(d for _, d in audio) / 1e9 - 14.4 / args.rate) > 0.1
+    or ids != expected
+    or abs(sum(d for _, d in audio) / 1e9 - target) > 0.1
     or not history
-    or history[-1] != 15
+    or history[-1] != total
 ):
     raise SystemExit("incomplete presentation")

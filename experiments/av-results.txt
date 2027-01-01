@@ -1,0 +1,10 @@
+Debian FFmpeg 7.1.5
+discarded 15636 uncommitted bytes
+finalization wrote 512 header bytes and 306 tail bytes, total file 91850
+135 AAC packets, exact rounded PTS, 138240 PCM samples match continuous decode
+72 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK
+Nix FFmpeg 9.1
+discarded 16618 uncommitted bytes
+finalization wrote 512 header bytes and 306 tail bytes, total file 100438
+135 AAC packets, exact rounded PTS, 138240 PCM samples match continuous decode
+72 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK

@@ -44,6 +44,62 @@ fn main() -> std::io::Result<()> {
     if child.is_none() {
         fs::create_dir(&dir)?;
         env::set_current_dir(&dir)?;
+        // One uninterrupted AAC source. Split only on 1024-sample ADTS packet boundaries.
+        let source = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=621:r=48000:d=3",
+                "-c:a",
+                "aac",
+                "-f",
+                "adts",
+                "-",
+            ])
+            .output()?;
+        assert!(source.status.success());
+        let mut packet = &source.stdout[..];
+        let mut boundaries = vec![0];
+        for _ in 0..136 {
+            assert_eq!(packet[0], 255);
+            let size = ((packet[3] as usize & 3) << 11)
+                | ((packet[4] as usize) << 3)
+                | (packet[5] as usize >> 5);
+            packet = &packet[size..];
+            boundaries.push(source.stdout.len() - packet.len());
+        }
+        // Omit the priming packet in both the fixture and its reference.
+        fs::write(
+            "reference.aac",
+            &source.stdout[boundaries[1]..boundaries[136]],
+        )?;
+        for i in 0..3 {
+            // Supply an AudioSpecificConfig before the streaming MKV header is emitted.
+            let mut mux = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "aac",
+                    "-i",
+                    "pipe:0",
+                    "-c:a",
+                    "copy",
+                    "-bsf:a",
+                    "aac_adtstoasc",
+                    &format!("source-{i}.m4a"),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            mux.stdin
+                .take()
+                .unwrap()
+                .write_all(&source.stdout[boundaries[1 + 45 * i]..boundaries[46 + 45 * i]])?;
+            assert!(mux.wait()?.success());
+        }
         for phase in ["interrupt", "resume"] {
             let result = Command::new(env::current_exe()?)
                 .env("EPHEMERA_PROBE_PHASE", phase)
@@ -72,7 +128,48 @@ fn main() -> std::io::Result<()> {
             .lines()
             .map(|line| line.parse::<u64>().unwrap())
             .collect();
-        assert_eq!(pts, (0..75).map(|i| i * 40).collect::<Vec<_>>());
+        assert_eq!(pts, (0..72).map(|i| i * 40).collect::<Vec<_>>());
+        let mut reference_audio = None;
+        for input in ["reference.aac", "video.mkv"] {
+            let audio = Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-xerror", "-i", input, "-map", "0:a:0", "-f", "s16le", "-",
+                ])
+                .output()?;
+            assert!(audio.status.success());
+            assert_eq!(audio.stdout.len(), 135 * 1024 * 2);
+            if let Some(original) = reference_audio {
+                assert!(
+                    audio.stdout == original,
+                    "decoded audio differs from source"
+                );
+            }
+            reference_audio = Some(audio.stdout);
+        }
+        let audio_pts = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=pts",
+                "-of",
+                "csv=p=0",
+                "video.mkv",
+            ])
+            .output()?;
+        assert!(audio_pts.status.success());
+        let actual: Vec<_> = std::str::from_utf8(&audio_pts.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            (0..135).map(|i| (i * 64 + 1) / 3).collect::<Vec<_>>()
+        );
+        println!("135 AAC packets, exact rounded PTS, 138240 PCM samples match continuous decode");
         let decode = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -94,7 +191,7 @@ fn main() -> std::io::Result<()> {
         assert!(decode.success());
         assert_eq!(fs::read("out.json")?, br#"{"fixture":true}"#);
         println!(
-            "75 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK"
+            "72 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK"
         );
         env::set_current_dir(env::temp_dir())?;
         fs::remove_dir_all(dir)?;
@@ -127,7 +224,7 @@ fn main() -> std::io::Result<()> {
         file.seek(SeekFrom::End(0))?;
     }
     for job in offsets.len()..3 {
-        // Capture a single bounded one-second output from stdout, never a temporary media file.
+        // Capture a single bounded 960 ms output from stdout, never a temporary media file.
         let out = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -135,11 +232,15 @@ fn main() -> std::io::Result<()> {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=s=160x96:r=25:d=3",
-                "-ss",
-                &job.to_string(),
-                "-t",
-                "1",
+                &format!("testsrc2=s=160x96:r=25:d=3,trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS",job*24,(job+1)*24),
+                "-i",
+                &format!("source-{job}.m4a"),
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:a",
+                "copy",
                 "-c:v",
                 "libsvtav1",
                 "-preset",
@@ -149,9 +250,11 @@ fn main() -> std::io::Result<()> {
                 "-flags",
                 "+global_header",
                 "-g",
-                "25",
+                "24",
                 "-f",
                 "matroska",
+                "-avoid_negative_ts",
+                "disabled",
                 "-live",
                 "1",
                 "-write_crc32",
@@ -182,15 +285,18 @@ fn main() -> std::io::Result<()> {
             match id {
                 TRACKS => {
                     let mut tracks = data;
-                    let (id, mut track) = next(&mut tracks);
-                    assert!(id == 0xae && tracks.is_empty());
                     let mut config = Vec::new();
-                    while !track.is_empty() {
-                        let (id, value) = next(&mut track);
-                        if id != 0x73c5 {
-                            config.extend(element(id, value));
+                    for _ in 0..2 {
+                        let (id, mut track) = next(&mut tracks);
+                        assert_eq!(id, 0xae);
+                        while !track.is_empty() {
+                            let (id, value) = next(&mut track);
+                            if id != 0x73c5 {
+                                config.extend(element(id, value));
+                            }
                         }
                     }
+                    assert!(tracks.is_empty());
                     if job == 0 {
                         track_pos = file.stream_position()? - base;
                         file.write_all(&element(TRACKS, data))?;
@@ -201,14 +307,29 @@ fn main() -> std::io::Result<()> {
                     compatible = true;
                 }
                 CLUSTER => {
-                    assert!(compatible && offsets.len() == job);
+                    assert!(compatible);
                     let mut blocks = data;
-                    assert_eq!(next(&mut blocks), (0xe7, &[0u8][..]));
-                    let mut check = blocks;
-                    let (id, block) = next(&mut check);
-                    assert!(id == 0xa3 && block[0] == 0x81 && block[3] & 128 != 0);
-                    offsets.push(file.stream_position()? - base);
-                    let mut body = element(0xe7, &(job as u64 * 1000).to_be_bytes());
+                    let (id, ts) = next(&mut blocks);
+                    assert!(id == 0xe7 && (1..=8).contains(&ts.len()));
+                    let local = ts.iter().fold(0u64, |t, &byte| t << 8 | byte as u64);
+                    // A job may contain more than one cluster. Cue its first video keyframe.
+                    if offsets.len() == job {
+                        let mut check = blocks;
+                        while !check.is_empty() {
+                            let (id, block) = next(&mut check);
+                            assert_eq!(id, 0xa3);
+                            if block[0] == 0x81 {
+                                assert!(block[3] & 128 != 0);
+                                assert_eq!(
+                                    local as i64 + i16::from_be_bytes([block[1], block[2]]) as i64,
+                                    0
+                                );
+                                offsets.push(file.stream_position()? - base);
+                                break;
+                            }
+                        }
+                    }
+                    let mut body = element(0xe7, &(job as u64 * 960 + local).to_be_bytes());
                     body.extend(blocks);
                     let bytes = element(CLUSTER, &body);
                     if interrupted && job == 1 {
@@ -245,7 +366,7 @@ fn main() -> std::io::Result<()> {
         cues.extend(element(
             0xbb,
             &[
-                element(0xb3, &(i as u64 * 1000).to_be_bytes()),
+                element(0xb3, &(i as u64 * 960).to_be_bytes()),
                 element(0xb7, &location),
             ]
             .concat(),
@@ -266,7 +387,7 @@ fn main() -> std::io::Result<()> {
         INFO,
         &[
             element(0x2ad7b1, &1_000_000u32.to_be_bytes()),
-            element(0x4489, &3000f64.to_be_bytes()),
+            element(0x4489, &2880f64.to_be_bytes()),
             element(0x4d80, b"Ephemera"),
             element(0x5741, b"probe"),
         ]
