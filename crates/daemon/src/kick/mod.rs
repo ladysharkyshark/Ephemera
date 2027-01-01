@@ -194,18 +194,9 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
             Ok(())
         };
     };
-    // The guest control samples the resolution observed in normal guest
-    // playback. Signed-in discovery ranks the complete master independently of ABR.
-    let ceiling = if hd {
-        1080
-    } else if cookie.is_some() {
-        u64::MAX
-    } else {
-        720
-    };
     println!("Channel info HTTP 200, live");
     let (source, vod) = tokio::join!(
-        media::select(&client, &live.master, ceiling),
+        media::select(&client, &live.master),
         vod_status(&client, &live)
     );
     match vod {
@@ -225,7 +216,7 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
     loop {
         if !refreshed && start.elapsed() >= refresh_at {
             let next = live.renew(discover(&client, channel, cookie).await?)?;
-            let renewal = media::select(&client, &next.master, ceiling).await?;
+            let renewal = media::select(&client, &next.master).await?;
             println!(
                 "Same broadcast, master URL changed {}, rendition URL changed {}",
                 live.master != next.master,
@@ -265,18 +256,26 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
     }
 }
 
+fn probe_flags(options: &[OsString]) -> Result<(bool, bool)> {
+    let mut login = false;
+    let mut hd = false;
+    for flag in options {
+        match flag.to_str() {
+            Some("--cookie-stdin") if !login => login = true,
+            Some("--verify-hd") if !hd => hd = true,
+            _ => {
+                return Err(
+                    "expected --probe-kick <channel-url> [--cookie-stdin] [--verify-hd]".into(),
+                );
+            }
+        }
+    }
+    Ok((login, hd))
+}
+
 pub(super) async fn probe(url: &OsStr, options: &[OsString]) -> Result<()> {
     let channel = channel_slug(url)?;
-    let (login, hd) = match options {
-        [] => (false, false),
-        [flag] if flag == "--cookie-stdin" => (true, false),
-        [flag, verify] if flag == "--cookie-stdin" && verify == "--verify-hd" => (true, true),
-        _ => {
-            return Err(
-                "expected --probe-kick <channel-url> [--cookie-stdin [--verify-hd]]".into(),
-            );
-        }
-    };
+    let (login, hd) = probe_flags(options)?;
     let cookie = if login {
         if io::stdin().is_terminal() {
             return Err("pipe the Kick cookie on stdin to avoid terminal echo".into());
@@ -299,6 +298,20 @@ pub(super) async fn probe(url: &OsStr, options: &[OsString]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn continuous_verification_is_independent_of_login() {
+        assert_eq!(probe_flags(&[]).unwrap(), (false, false));
+        assert_eq!(probe_flags(&["--verify-hd".into()]).unwrap(), (false, true));
+        assert_eq!(
+            probe_flags(&["--cookie-stdin".into()]).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            probe_flags(&["--cookie-stdin".into(), "--verify-hd".into()]).unwrap(),
+            (true, true)
+        );
+    }
 
     #[test]
     fn viewer_cookie_is_a_single_bounded_sensitive_value() {

@@ -1,10 +1,15 @@
 # Kick discovery and source selection
 
-On January 1, 2027, Ephemera resolved a public Kick channel from its URL
-with an existing viewer session. It decoded **120 seconds of 1920×1080 video
-at 60 fps** with stereo AAC. The master and rendition URLs both changed
-during the run. The broadcast ID stayed the same and all 60 consecutive
-segments decoded, yielding 7,200 video frames.
+Ephemera always selects the highest available video resolution and the
+highest frame rate at that resolution. It uses the same rule on every
+refresh, with or without a viewer session. A failed media request stops
+the probe instead of triggering a quality downgrade.
+
+**The public xqc broadcast delivered 1080p60 without login.** On January 1,
+2027, the native probe decoded 120 seconds of 1920×1080 video at 60 fps
+with stereo AAC, starting from the channel URL alone. The signed-in run
+also passed. Both runs decoded 7,200 frames in 60 consecutive segments
+across renewal of the master and rendition URLs.
 
 The [Rust probe](../crates/daemon/src/kick/mod.rs) runs in `ephemerad` and
 exits after validation. It opens no server port and writes no recording.
@@ -21,15 +26,20 @@ nix develop --quiet --no-update-lock-file .#kick
 cargo build -q --locked -p ephemerad
 daemon="${CARGO_TARGET_DIR:-target}/debug/ephemerad"
 "$daemon" --probe-kick https://kick.com/xqc
+"$daemon" --probe-kick https://kick.com/xqc --verify-hd
 "$daemon" --probe-kick https://kick.com/anythingelse
 ```
 
-A guest check samples the best rendition up to 720p, then samples again
-after 75 seconds. That ceiling reproduces ordinary signed-out playback in
-the control. The probe reports the highest advertised resolution separately.
-It never activates a trial. An offline channel returns immediately.
+The default check samples the best rendition twice, resolving the channel
+again after 75 seconds. An offline channel returns immediately.
 
-### Use an existing viewer session
+`--verify-hd` checks at least 120 seconds of consecutive video with a
+minimum of 1920×1080 and 59.9 fps, allowing 59.94 fps sources. It checks
+decoded frame counts against each segment duration. Higher resolutions and
+frame rates are preserved. A two-minute check can transfer roughly 130 MB
+at the measured bitrate. The media checks have a four-minute deadline.
+
+### Optional viewer session
 
 Sign in to Kick in a browser you control. Supply only the value of the
 `Cookie` request header from the signed-in `https://kick.com/<channel>`
@@ -52,19 +62,13 @@ the value out of command arguments, shell history, files and reports.
 )
 ```
 
-Omit `--verify-hd` to sample the highest available rendition twice.
-With the flag, the probe requires at least 120 seconds of consecutive
-1080p video at 59.9–60.1 fps and checks decoded frame counts against each
-segment duration. A two-minute check can transfer roughly 130 MB at the
-measured bitrate. The media checks have a four-minute deadline.
-
-**Viewer renewal is manual.** Ephemera confirms the signed-in marker in
-the channel page before discovery and again on refresh. A public success
-from the metadata endpoint alone cannot establish sign-in. If the page
-shows a guest, has an unknown login state or rejects the request, the
-probe stops. Renew the browser session and supply a fresh value on the
-next run. The probe neither persists the session nor applies cookie
-rotations. A site markup change can also prevent confirmation.
+**Viewer renewal is manual.** With `--cookie-stdin`, Ephemera checks the
+signed-in marker on the channel page before discovery and again on refresh.
+The metadata endpoint also succeeds for guests. If the page shows a guest,
+has an unknown login state or rejects the request, the probe stops. Renew
+the browser session and supply a fresh value on the next run. The probe
+neither persists the session nor applies cookie rotations. A site markup
+change can also prevent confirmation.
 
 ## Source selection
 
@@ -109,10 +113,11 @@ control was anythingelse.
 | 01:54 | Fresh headless Firefox | Web metadata and playback returned 200. The live control decoded 720p. The offline control had a null livestream, no observed playback request and zero frames. |
 | 02:14 | Signed-in browser | One live master. 71 HD bodies from 16.54 to 153.80 seconds after capture start yielded 4,013 partial frames at 1080p60. All 71 bodies had trailing zero padding. |
 | 02:19 | Native reader with the viewer's issued live link | The master was still accepted about five minutes after capture. Cookie-free media requests decoded 60 consecutive two-second 1080p60 segments. |
-| 02:24–02:34 | Native guest client | Both channel lookups returned 200. The live control decoded 720p60 before and after replacing both URLs. The offline control retained a playback URL. |
+| 02:24–02:34 | Early guest experiment | Both channel lookups returned 200. The original probe imposed its own 720p ceiling despite the master offering 1080p60. That ceiling has been removed. The offline control retained a playback URL. |
 | 02:35 | Temporary Firefox login | After the visible window closed the headless session could not confirm sign-in. A local control showed that session restore affects session cookies. The exact cause on Kick remains unknown. |
 | 02:42–02:48 | Native viewer session | The first continuous run decoded 65 segments in 130 seconds of media. Checking the stop condition after each segment gave exactly 120 seconds on repeat. Both runs renewed both URLs at the same broadcast ID and decoded 1080p60 throughout. |
 | 02:45–02:47 | Negative controls | The native viewer check stopped on a real guest page with a synthetic input. Anonymous Python still returned 403 on all four endpoints, including `/info`. |
+| 03:09–03:11 | Native client without cookies | Both the default probe and `--verify-hd` selected 1080p60 before and after the 75-second refresh. Continuous verification passed for 120 seconds without a browser, trial or previously captured link. |
 
 A browser playback POST on `web.kick.com/api/v1/stream/{id}/playback`
 returned live, DVR and VOD fields. The issued live link matched the
@@ -122,7 +127,7 @@ native client could use the link it received directly. Resource Timing
 sometimes omitted playback or CDN requests even while frames advanced.
 The original yt-dlp discovery failure remains unexplained.
 
-### Guest HD trial
+### Automatic quality changes in Kick's browser player
 
 In a cache-disabled 129-second capture starting at 01:42:24, the viewer
 accepted the trial and left quality selection automatic. One playback
@@ -138,10 +143,10 @@ POST and one live master succeeded. No VOD master appeared.
 
 The first downgrade followed the first 1080p request by 60.05 seconds
 without a CDN error or replacement master. The viewer reported that the
-offer depended on site state. These observations are consistent with a
-player timer. They cannot establish server enforcement or the cause of
-the later 480p change. The HAR contained zero padding in 30 of 31 HD
-bodies. Disabling the browser cache still allows player buffering.
+offer depended on site state. The signed-out native test sustained 1080p60
+beyond this transition. The cause of the later 480p change remains unknown.
+The HAR contained zero padding in 30 of 31 HD bodies. Disabling the browser
+cache still allows player buffering.
 
 ### Audio and earlier footage
 
@@ -176,7 +181,8 @@ for [#21](https://github.com/ladysharkyshark/Ephemera/issues/21) and
   fields alone do not establish viewer HLS access. The [OAuth flow](https://docs.kick.com/getting-started/generating-tokens-oauth2-flow)
   uses client credentials for app tokens and a separate authorization
   grant with refresh tokens for user access. The probe uses the website
-  session. No developer application grant or OAuth refresh was exercised.
+  endpoints with an optional viewer session. No developer application grant
+  or OAuth refresh was exercised.
 - [Curiosa's HTTP code](https://github.com/ladysharkyshark/curiosa/blob/e5193c9cd051b235fe63a042f8790fe49d04054b/crates/curiosa-core/src/http.rs)
   scopes cookies, handles rotations and redirects, redacts credentials
   and bounds reads. Its [Chromium](https://github.com/ladysharkyshark/curiosa/blob/e5193c9cd051b235fe63a042f8790fe49d04054b/crates/curiosa-core/src/chromium.rs)

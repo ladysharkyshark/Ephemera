@@ -59,14 +59,12 @@ fn parse(bytes: &[u8]) -> Result<Playlist> {
     Ok(playlist)
 }
 
-fn best(master: &MasterPlaylist, ceiling: u64) -> Result<(&VariantStream, Resolution)> {
+fn best(master: &MasterPlaylist) -> Result<(&VariantStream, Resolution)> {
     master
         .variants
         .iter()
         .filter_map(|v| Some((v, v.resolution?)))
-        .filter(|(v, r)| {
-            !v.is_i_frame && !v.uri.is_empty() && r.width > 0 && r.height > 0 && r.height <= ceiling
-        })
+        .filter(|(v, r)| !v.is_i_frame && !v.uri.is_empty() && r.width > 0 && r.height > 0)
         .max_by_key(|(v, resolution)| {
             (
                 resolution.height,
@@ -78,20 +76,19 @@ fn best(master: &MasterPlaylist, ceiling: u64) -> Result<(&VariantStream, Resolu
         .ok_or_else(|| "no suitable video rendition".into())
 }
 
-pub(super) async fn select(client: &Client, url: &Url, ceiling: u64) -> Result<Source> {
+pub(super) async fn select(client: &Client, url: &Url) -> Result<Source> {
     let body = read(client.get(url.clone()), PLAYLIST_LIMIT, "master").await?;
     let Playlist::MasterPlaylist(master) = parse(&body)? else {
         return Err("expected an HLS master, received a media playlist".into());
     };
-    let (selected, resolution) = best(&master, ceiling)?;
+    let (selected, resolution) = best(&master)?;
     let audio = master
         .alternatives
         .iter()
         .filter(|a| a.media_type == AlternativeMediaType::Audio)
         .count();
-    let (_, highest) = best(&master, u64::MAX)?;
     println!(
-        "Master HTTP 200, highest advertised {highest}, selected {resolution} at {:.3} fps, {audio} audio declarations",
+        "Master HTTP 200, selected {resolution} at {:.3} fps, {audio} audio declarations",
         selected.frame_rate.unwrap_or_default()
     );
     Ok(Source {
@@ -227,8 +224,8 @@ fn inspect(bytes: &[u8], source: &Source, duration: f32, hd: bool) -> Result<(u3
     if hd && (f64::from(decoded) - f64::from(duration) * rate).abs() > 1.5 {
         return Err("frame count does not match advertised segment duration".into());
     }
-    if hd && (source.width != 1920 || source.height != 1080 || !(59.9..=60.1).contains(&rate)) {
-        return Err("sample did not meet 1080p60 target".into());
+    if hd && (source.width < 1920 || source.height < 1080 || rate < 59.9) {
+        return Err("the highest rendition falls below the 1080p60 verification minimum".into());
     }
     let mut summary = format!(
         "Segment HTTP 200, {}x{} at {rate:.3} fps, {decoded} decoded frames",
@@ -294,13 +291,27 @@ slow.m3u8
         .unwrap() else {
             panic!("expected master")
         };
-        assert_eq!(best(&master, 720).unwrap().0.uri, "low.m3u8");
-        assert_eq!(best(&master, u64::MAX).unwrap().0.uri, "source.m3u8");
-        assert!(best(&master, 480).is_err());
+        assert_eq!(best(&master).unwrap().0.uri, "source.m3u8");
         assert_eq!(
             master.alternatives[0].media_type,
             AlternativeMediaType::Audio
         );
+    }
+
+    #[test]
+    fn select_720p_only_when_it_is_the_best_available_video() {
+        let mut master = MasterPlaylist::default();
+        assert!(best(&master).is_err());
+        for (width, height) in [(854, 480), (1280, 720), (1920, 1080), (3840, 2160)] {
+            let resolution = Resolution { width, height };
+            master.variants.push(VariantStream {
+                uri: format!("{height}.m3u8"),
+                resolution: Some(resolution),
+                frame_rate: Some(60.0),
+                ..Default::default()
+            });
+            assert_eq!(best(&master).unwrap().1, resolution);
+        }
     }
 
     #[test]
@@ -350,5 +361,17 @@ slow.m3u8
         assert!(inspect(&serde_json::to_vec(&streams).unwrap(), &source, 2.0, false).is_ok());
         streams["streams"][0]["height"] = 720.into();
         assert!(inspect(&serde_json::to_vec(&streams).unwrap(), &source, 2.0, false).is_err());
+    }
+
+    #[test]
+    fn hd_verification_accepts_higher_resolution_and_frame_rate() {
+        let source = Source {
+            playlist: master_url("https://cdn.live-video.net/media.m3u8").unwrap(),
+            width: 3840,
+            height: 2160,
+        };
+        let streams = br#"{"streams":[{"codec_type":"video","width":3840,"height":2160,
+            "avg_frame_rate":"120/1","nb_read_frames":"240"}]}"#;
+        assert_eq!(inspect(streams, &source, 2.0, true).unwrap().0, 240);
     }
 }
