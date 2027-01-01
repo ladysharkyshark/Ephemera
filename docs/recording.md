@@ -58,12 +58,16 @@ revision it read. Compare revisions before mapping a page to playable time.
 `Journal::create` initializes `journal.sqlite3` in a recording directory.
 `Journal::open` requires a matching platform and broadcast ID. The
 [original schema](../crates/daemon/src/recording/schema.sql),
-[source tables](../crates/daemon/src/recording/sources.sql) and
-[chat tables](../crates/daemon/src/recording/chat.sql) use SQLite
-`user_version = 3` and full synchronous writes. Opening a matching v1
-or v2 journal for recording adds the missing tables in one transaction
-and preserves its clocks, intervals and revision. Reading chat over HTTP
-leaves older schemas intact. Unknown versions are refused.
+[source tables](../crates/daemon/src/recording/sources.sql),
+[chat tables](../crates/daemon/src/recording/chat.sql) and
+[playback migration](../crates/daemon/src/recording/playback.sql) use
+SQLite `user_version = 4` and full synchronous writes. Opening a matching
+v1, v2 or v3 journal for recording adds missing schema elements in one
+transaction and preserves its clocks, intervals and revision. Version 4
+adds a channel label and an index for live playback refreshes. Existing
+recordings can lack a channel label until rediscovered. Browsing, reading
+chat and [playing source media](playback.md) leave older schemas intact.
+Unknown versions are refused.
 
 The session holds the recording directory lock while checking stored
 files. `Journal::open` queues these checks. Call `check_next_source`

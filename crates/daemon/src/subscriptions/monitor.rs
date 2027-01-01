@@ -148,6 +148,11 @@ impl Recorder {
                         .await
                         .map_err(|_| SubscriptionError::Storage)?
                         .map_err(|_| SubscriptionError::Storage)?;
+                    updates.send_if_modified(|view| {
+                        view.get_mut(channel)
+                            .and_then(|row| row.capture.take())
+                            .is_some()
+                    });
                     recorder.capture = Self::video(journal, channel, updates);
                 }
                 recorder
@@ -156,8 +161,9 @@ impl Recorder {
                 let path = directory.clone();
                 let id = identity.clone();
                 let start = live.start_utc_us;
+                let slug = channel.to_owned();
                 let (journal, lease) =
-                    tokio::task::spawn_blocking(move || Self::open(&path, id, start))
+                    tokio::task::spawn_blocking(move || Self::open(&path, id, start, &slug))
                         .await
                         .map_err(|_| SubscriptionError::Storage)??;
                 updates.send_modify(|view| {
@@ -214,6 +220,7 @@ impl Recorder {
         directory: &Path,
         identity: BroadcastId,
         start: Option<i64>,
+        channel: &str,
     ) -> Result<(Journal, File), SubscriptionError> {
         fs::create_dir_all(directory).map_err(|_| SubscriptionError::Storage)?;
         let lease = File::open(directory).map_err(|_| SubscriptionError::Storage)?;
@@ -232,6 +239,9 @@ impl Recorder {
             )
             .map_err(|_| SubscriptionError::Storage)?,
         };
+        journal
+            .observe_channel(channel)
+            .map_err(|_| SubscriptionError::Storage)?;
         Ok((journal, lease))
     }
 }

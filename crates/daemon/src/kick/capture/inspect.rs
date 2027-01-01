@@ -1,36 +1,15 @@
 //! Demux the original TS. No remuxing, resampling or frame conversion.
 
+use crate::transport::{Probe, ratio};
 use ephemerad::recording::{
     AudioFragment, AudioTrack, Fragment, FragmentId, Quality, Source, SourceFragment, Video,
 };
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Job, Result, Track, media,
+    Job, Result, Track,
     playlist::{self, Delivery},
 };
-
-#[derive(Deserialize)]
-struct Probe {
-    streams: Vec<Value>,
-    packets: Vec<Packet>,
-}
-
-#[derive(Deserialize)]
-struct Packet {
-    stream_index: u64,
-    pts: Option<i64>,
-    dts: Option<i64>,
-    duration: Option<i64>,
-    flags: String,
-}
-
-fn ratio(value: &Value) -> Option<(u32, u32)> {
-    let (a, b) = value.as_str()?.split_once('/')?;
-    let (a, b) = (a.parse().ok()?, b.parse().ok()?);
-    (a > 0 && b > 0).then_some((a, b))
-}
 
 fn codec(stream: &Value) -> Result<String> {
     stream["codec_name"]
@@ -40,7 +19,7 @@ fn codec(stream: &Value) -> Result<String> {
 }
 
 pub(super) async fn inspect(job: &Job, data: &[u8], broadcast: &str) -> Result<SourceFragment> {
-    let probe: Probe = serde_json::from_slice(&media::probe(data, false).await?)?;
+    let probe: Probe = serde_json::from_slice(&crate::transport::probe(data, false).await?)?;
     let video = probe.streams.iter().find(|s| s["codec_type"] == "video");
     let mut audio = Vec::new();
     let mut declarations = job.track.audio();
@@ -146,6 +125,7 @@ pub(super) async fn inspect(job: &Job, data: &[u8], broadcast: &str) -> Result<S
             id: id(rendition),
             video,
             audio,
+            needs_preroll: !first.flags.contains('K'),
             quality: if source.frame_rate > 0. && fps + 0.15 < source.frame_rate {
                 Quality::Degraded
             } else {

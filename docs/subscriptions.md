@@ -32,6 +32,8 @@ Content-Length: 30
 | `PATCH /subscriptions/kick/xqc` | Send `{"enabled":false}` to stop or `{"enabled":true}` to resume. |
 | `DELETE /subscriptions/kick/xqc` | Stops monitoring, removes the subscription and returns 204. Existing recordings remain on disk. |
 | `GET /events` | Opens a server-sent event stream with an immediate snapshot and subsequent changes. |
+| `GET /recordings` | Lists growing and completed recordings, including those from removed subscriptions. |
+| `POST /recordings/kick/{broadcast_id}/playback` | Opens a [source playback session](playback.md) with seekable ranges and DASH manifests. |
 | `GET /recordings/kick/{broadcast_id}/chat?start_us=0&end_us=60000000` | Reads the first minute of [chat history](chat.md#read-a-time-range), including moderation events and gaps. |
 
 The channel key is the lowercase slug from a single Kick channel URL.

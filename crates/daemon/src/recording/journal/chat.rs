@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use ephemera_api::chat::{ChatCursor, ChatEntry, ChatEvent, ChatGap, ChatPage, ChatQuery};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::{BroadcastId, Journal, Result, VERSION, connect};
+use super::{BroadcastId, Journal, Result, VERSION, connect, journal_version, reader};
 
 pub struct ObservedEvent {
     pub platform_utc_us: Option<i64>,
@@ -163,15 +163,9 @@ pub fn chat_history(
     if !query.valid() {
         return Err("invalid chat query".into());
     }
-    let mut db = Connection::open_with_flags(
-        directory.join("journal.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let mut db = reader(directory)?;
     let tx = db.transaction()?;
-    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if !(1..=VERSION).contains(&version) {
-        return Err("unsupported recording journal version".into());
-    }
+    let version = journal_version(&tx)?;
     let recording = Journal::read_recording(&tx, expected)?;
     let mut page = ChatPage {
         broadcast_id: recording.broadcast.id,

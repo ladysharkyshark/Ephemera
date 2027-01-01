@@ -215,6 +215,7 @@ dependencies = [
  "axum",
  "ephemera-api",
  "futures-util",
+ "iso-639",
  "jiff",
  "m3u8-rs",
  "reqwest",
@@ -584,6 +585,12 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+
+[[package]]
+name = "iso-639"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad7d3f647f560b2e5c7d7da6d9326223893247feb3e086a388a14654683aa2f2"
 
 [[package]]
 name = "itoa"

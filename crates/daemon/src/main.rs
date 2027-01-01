@@ -1,6 +1,8 @@
 mod kick;
+mod playback;
 mod storage;
 mod subscriptions;
+mod transport;
 
 use std::env;
 use std::future::IntoFuture;

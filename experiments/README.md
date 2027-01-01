@@ -114,3 +114,33 @@ headless profile. It requests muted playback if paused on a matched broadcast
 and leaves the quality and trial controls alone. Timings start after Firefox
 acknowledges navigation. Counts include dropped frames. A missing Resource
 Timing entry or an idle video element cannot establish offline status.
+
+## Source DVR over HTTP (#8)
+
+The [daemon test](../crates/daemon/src/playback/tests.rs) starts the real
+subscription worker and HTTP router with a local Kick discovery fixture.
+[The viewer](../tests/dvr.py) provides a growing MPEG-TS origin and uses
+[GStreamer playbin3](https://gstreamer.freedesktop.org/documentation/playback/playbin3.html)
+over loopback. The daemon creates fMP4 only when requested. Run from
+the repository root without a display, account or GPU.
+
+```sh
+nix develop --quiet --no-update-lock-file .#ci --command cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr -- --nocapture
+nix develop --quiet --no-update-lock-file .#ci --command env EPHEMERA_DVR_HD=1 cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr -- --nocapture
+```
+
+The first run is part of the workspace checks. In the pinned shell the
+320×160 run delivered all 350 frames at 25 fps. The 1920×1080 run delivered
+all 840 at 60 fps. Both opened the two sides of a gap, observed backfill
+in a new session, rewound, paused, resumed, sought to frame 84 between
+keyframes and played through the live-to-static transition. A completed
+session selected Spanish commentary and sought to the final two seconds
+at frame 300 or 720.
+
+The test compares compressed H.264 and three AAC streams against their
+original transport packets at the start, second fragment and end. It checks
+presentation and decode timestamps within one output tick, including
+B-frames, independent audio boundaries and a 100 ms lead. It also checks
+byte-range responses and immutable retries after backfill and completion.
+See the [playback guide](../docs/playback.md#playback-findings) for
+the sparse-window failure, public retest and limits of these checks.
