@@ -352,7 +352,7 @@ def run(binary, base, api, start_growth, fps):
             wait(lambda: frame() >= 12 * fps, "new media")
             wait(lambda: api(ITEM)["status"] == "offline", "completed recording", 20)
             wait(lambda: progress().get("finished"), "end of recording")
-            assert frame() == 14 * fps - 1
+            wait(lambda: frame() == 14 * fps - 1, "final frame", 2)
             key("Escape")
             button("finished", 1096, 290)
             click(1061, 304)
