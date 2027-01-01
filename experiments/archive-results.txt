@@ -1,0 +1,3 @@
+discarded 11260 uncommitted bytes
+finalization wrote 512 header bytes and 306 tail bytes, total file 66374
+75 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK

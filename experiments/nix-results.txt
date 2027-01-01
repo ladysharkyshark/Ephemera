@@ -1,0 +1,20 @@
+GStreamer 1.28.9 Namespace(static=False, duration=True, rate=1.5, initial=11, control=False) initial 7.68 seek True MPDs [11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.543 max gap ms 144.5 at frame 213 near switch 29.7
+audio span 9.535 max gap ms 107.8 at frame 213 near switch 58.6
+audio seconds 9.57
+GStreamer 1.28.9 Namespace(static=False, duration=True, rate=1.5, initial=8, control=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.57 max gap ms 160.3 at frame 174 near switch 29.1
+audio span 9.542 max gap ms 217.5 at frame 352 near switch 60.4
+audio seconds 9.57
+GStreamer 1.28.9 Namespace(static=False, duration=False, rate=1.5, initial=8, control=False) initial 0.0 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 144 [0, 1, 2] [141, 142, 143] exact False
+video span 3.804 max gap ms 83.4 at frame 65 near switch 29.6
+audio span 3.758 max gap ms 61.8 at frame 120 near switch 61.8
+audio seconds 3.81
+incomplete presentation
+exit 1
+discarded 12823 uncommitted bytes
+finalization wrote 512 header bytes and 306 tail bytes, total file 77385
+75 decoded AV1 frames, exact 40 ms PTS, seek command and attachment extraction OK

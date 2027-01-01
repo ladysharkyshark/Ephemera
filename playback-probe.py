@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Disposable Linux test harness. Requires FFmpeg, GStreamer playbin3, GI and decoders."""
 import gi, http.server, os, subprocess, tempfile, threading, time
 from pathlib import Path

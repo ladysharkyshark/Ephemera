@@ -1,0 +1,45 @@
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, control=True) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.573 max gap ms 186.9 at frame 192 near switch 56.4
+audio span 9.555 max gap ms 172.3 at frame 192 near switch 47.9
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, control=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.572 max gap ms 521.6 at frame 238 near switch 27.0
+audio span 9.55 max gap ms 499.6 at frame 238 near switch 48.1
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.0, control=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 14.355 max gap ms 80.3 at frame 75 near switch 44.5
+audio span 14.375 max gap ms 53.1 at frame 75 near switch 29.8
+audio seconds 14.4
+GStreamer 1.26.2 Namespace(static=True, duration=False, rate=1.5, control=False) initial 0.0 seek True MPDs [15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.573 max gap ms 58.1 at frame 142 near switch 50.9
+audio span 9.553 max gap ms 56.8 at frame 145 near switch 45.6
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=False, rate=1.5, control=False) initial -0.0 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 144 [0, 1, 2] [141, 142, 143] exact False
+video span 3.81 max gap ms 29.2 at frame 18 near switch 28.3
+audio span 3.79 max gap ms 46.9 at frame 120 near switch 46.9
+audio seconds 3.81
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, control=False) initial 4.8 seek True MPDs [8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.573 max gap ms 544.4 at frame 238 near switch 27.3
+audio span 9.551 max gap ms 519.0 at frame 238 near switch 47.6
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=11, control=False) initial 7.68 seek True MPDs [11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.57 max gap ms 63.6 at frame 335 near switch 27.5
+audio span 9.551 max gap ms 65.9 at frame 6 near switch 47.5
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=False, rate=1.5, initial=11, control=False) initial 0.0 seek True MPDs [11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.576 max gap ms 56.1 at frame 303 near switch 27.9
+audio span 9.553 max gap ms 47.5 at frame 120 near switch 47.5
+audio seconds 9.57
+GStreamer 1.26.2 Namespace(static=False, duration=True, rate=1.5, initial=9, control=False) initial 5.76 seek True MPDs [9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15] early []
+EOS frames 360 [0, 1, 2] [357, 358, 359] exact True
+video span 9.602 max gap ms 75.4 at frame 263 near switch 34.6
+audio span 9.601 max gap ms 62.8 at frame 359 near switch 47.3
+audio seconds 9.57

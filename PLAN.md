@@ -2,6 +2,8 @@
 
 **First usable release** — Subscribe to a Kick channel, start recording automatically, open the broadcast hours later on a Wayland desktop, rewind to the earliest captured point and watch at 1.5× with synchronized chat. Return to 1× near the live edge and remember the chosen catch-up rate. Keep source fragments playable after a restart. Ship source playback before progressive encoding. Make its temporary storage cost visible.
 
+See [the experiment guide](experiments/README.md) for the pinned Nix shell, commands and measured results.
+
 **Decision pending** — Can an ordinary GStreamer playbin3 pipeline play a daemon-generated adaptive presentation across the encoded/source boundary with no visible or audible interruption? Test this before extending the player. The first release can proceed with source-only media while this is investigated.
 
 ## Components and ownership
@@ -57,7 +59,7 @@ Kick source DVR and synchronized chat first. Then progressive archival with the 
 
 ## Reproducing the first screen
 
-Run `/usr/bin/python3 playback-probe.py` on Linux with FFmpeg (libx264 and libaom), Python GI and GStreamer bindings, playbin3, soup HTTP, adaptive demuxers and H.264/AV1 decoders. This disposable measurement script is separate from the Rust application and deployment. It generates temporary media, starts a loopback HTTP server, and removes the fixtures on exit. No account or GPU is needed. Use software decoders for comparable results.
+Run `python3 playback-probe.py` on Linux with FFmpeg (libx264 and libaom), Python GI and GStreamer bindings, playbin3, soup HTTP, adaptive demuxers and H.264/AV1 decoders. This disposable measurement script is separate from the Rust application and deployment. It generates temporary media, starts a loopback HTTP server, and removes the fixtures on exit. No account or GPU is needed. Use software decoders for comparable results.
 
 Read each output row as two codec letters (a = AV1, h = H.264), manifest type, requested rate, luma marker deviations, first-to-last frame span in seconds, completion status, frame count, boundary gap and largest gap in milliseconds. A four-second 25 fps fixture should produce 100 frames and a 3.96 s span at 1× or 2.64 s at 1.5×. The 1.5× case issues a flushing accurate seek at zero after preroll. The handoff callback measures a synchronized fakesink, not physical presentation.
 
@@ -69,4 +71,6 @@ See [raw measurements](playback-results.txt) and [probe](playback-probe.py). Deb
 
 Both mixed-codec HLS directions failed. Even same-codec HLS delivered four seconds in about two at 1× and no frames after the rate seek. Investigate the timestamp reset and playlist handling before attributing that to codec switching. The comparison is specific to these fixtures and this GStreamer runtime.
 
-**Next experiment** — Generate a growing dynamic MPD from an archived AV1 prefix and live H.264 tail with continuous AAC. Launch late, rewind, play at 1.5× across the boundary, converge to 1× and finalize without reopening. Start with controlled fMP4 fragments to isolate manifest behavior, then derive the same bytes from MKV and transport stream inputs. Run through the real Curiosa widget before committing to this protocol.
+### Growing DASH and archive append
+
+The [growing playback trials](experiments/README.md) exposed early EOS with an explicit segment timeline and a roughly half-second stall with constant durations at 1.5×. More starting headroom helped. Retain DASH as a candidate and test sustained live playback, refresh behavior and rate changes before choosing the transport. The Rust fixture recovered an interrupted append and finalized a single-track AV1 file without rewriting its clusters. Audio and safe recovery during header updates remain open.
