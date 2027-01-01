@@ -142,3 +142,16 @@ Treat an embedded null as an observation pending confirmation of its scope.
   (360p, 720p, 1080p) over stdin. Each contained H.264, one stereo 48 kHz AAC
   stream and timed ID3. Audio mix equivalence and live segment contents remain
   unverified. No credentials or media requests were replayed.
+
+The viewer reported no manual rewind and a possible pause. The first VOD
+segment requested was sixth from the end (01:33:47 UTC), about 70 seconds
+behind request time. The 720p requests repeated four intervals already fetched
+at 1080p. Request order therefore cannot establish the displayed position.
+The last live playlist lacked ENDLIST. The VOD snapshot ended about ten seconds
+behind its request time. Neither a broadcast end nor a pause is confirmed.
+
+The viewer also reported that the guest HD trial requires an explicit choice
+and becomes available again after clearing site cookies. This suggests browser
+state affects the offer. It does not identify where quality limits are enforced.
+Compare uninterrupted signed-out playback with and without accepting the offer,
+keeping the live player in view and recording the selection time.
