@@ -7,7 +7,7 @@
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       # Keep headless workspace checks independent of the media and desktop runtimes.
       workspaceTools = with pkgs; [
-        cargo rustc rustfmt clippy git coreutils
+        cargo rustc rustfmt clippy git coreutils pkg-config sqlite
       ];
       gst = pkgs.gst_all_1;
       # GStreamer bindings are only used by the playback experiments.
@@ -27,7 +27,7 @@
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = (with pkgs; [
           python
-          codex pkg-config ffmpeg-full ruff
+          codex ffmpeg-full ruff
           gobject-introspection
         ]) ++ plugins ++ workspaceTools;
         PYTHONPATH = "${python}/${pkgs.python3.sitePackages}";
