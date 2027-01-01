@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The daemon validates its storage directory, serves a health check and includes a [Kick discovery probe](docs/kick.md). Recording and the Wayland player are planned. See the [design](PLAN.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon validates its storage directory, serves a health check and includes a [Kick discovery probe](docs/kick.md). Its [recording journal and timeline](docs/recording.md) are ready for integration with capture. Automatic recording and the Wayland player are planned. See the [design](PLAN.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 
@@ -21,13 +21,13 @@ The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](h
 
 ## Development
 
-The default shell includes Codex and the media experiments. The smaller CI shell checks the Rust workspace without the desktop or media stacks.
+The default shell includes Codex and the media experiments. The smaller CI shell checks the Rust workspace without the desktop or media stacks. All shells supply SQLite and `pkg-config` for the journal.
 
 ```sh
 nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh
 ```
 
-This checks formatting, builds the locked workspace, runs Clippy and unit tests, and exercises a real process with display variables removed. The process test uses an ephemeral loopback port, stops the daemon, restarts on the same port and checks failure cases. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.
+This checks formatting, builds the locked workspace, runs Clippy and the Rust tests, and exercises a real process with display variables removed. The process test uses an ephemeral loopback port, stops the daemon, restarts on the same port and checks failure cases. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.
 
 - `ephemerad` owns configuration, storage, the HTTP listener and platform discovery.
 - `ephemera-api` defines wire types for the daemon and clients.

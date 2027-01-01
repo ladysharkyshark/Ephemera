@@ -1,0 +1,84 @@
+# Recording journal and broadcast time
+
+The daemon's [recording module](../crates/daemon/src/recording/mod.rs)
+keeps a SQLite journal beside each working recording. Capture, playback
+and chat can use the same timeline even when video arrives out of order.
+The health service and Kick probe never create a journal. Automatic
+capture is still planned.
+
+## Saving and resuming
+
+Use `Journal::timeline` once for a seek and its chat lookup. Each snapshot
+includes a revision, the original intervals in broadcast order and a list
+of playable ranges. Times use integer microseconds. Every range includes
+its start and excludes its end.
+
+- **Broadcast time** starts at the platform's start time in UTC. The local
+  capture start stays fixed even if earlier video arrives. The first
+  playable video and the earliest observed chat message can each move
+  earlier independently.
+- **Source time** uses the fragment's original presentation and optional
+  decode timestamps in ticks. Acquisition supplies the broadcast offset
+  of the first presented sample, accounting for latency when measured.
+  `Interval::broadcast_at_pts` converts a sample relative to that anchor,
+  so a reset in another fragment cannot move it.
+- **Playback time** starts at the earliest playable frame in this revision.
+  Use `position_at` to save the platform, broadcast ID and broadcast offset
+  in personal state. Use `resume` on a later snapshot to find that content
+  again. A different broadcast or unavailable frame returns `None`.
+
+For example, the viewer starts watching at broadcast second 10 and saves
+at second 13. The saved offset stays at 13 in each case.
+
+| Available video in broadcast seconds | Playback second for the saved frame |
+| --- | ---: |
+| 10–14 | 3 |
+| 6–8 and 10–14, with 8–10 unresolved | 7 |
+| 6–14 after backfill | 7 |
+| 6–8 and 10–14 if 8–10 is permanently lost instead | 5 |
+
+Verified and repaired video is playable, including footage marked
+degraded. Pending, corrupt and unknown intervals leave holes in the
+playback clock. Only irrecoverable gaps shorten it. The following
+range reports the removed duration in `skipped_before_us`. A change
+in source, rendition or discontinuity starts its own range even when
+no time was lost.
+
+Pass the original chat timestamp to `playback_at_utc`. A message during a
+gap has no playback instant. At a jump, playback resumes with the first
+frame after the gap and only messages that belong to that footage.
+`observe_chat` tracks the earliest timestamp. Message archival is separate.
+
+## Journal writes
+
+`Journal::create` initializes `journal.sqlite3` in a recording directory.
+`Journal::open` requires a matching platform and broadcast ID. The
+[schema](../crates/daemon/src/recording/schema.sql) uses SQLite
+`user_version = 1` and full synchronous writes.
+
+Use stable identifiers for sources and tracks. Technical labels accept
+ASCII letters, digits, hyphens, underscores and periods. Keep request
+URLs and credentials out of the journal. Each fragment records the
+original video format and frame rate, plus audio tracks identified by
+source and track ID with their language, role and format.
+
+`insert` accepts disjoint intervals in any order. The live or VOD source,
+rendition, discontinuity and sequence identify a fragment. Repeating
+the same fragment at the same interval leaves its state and the revision
+unchanged. Conflicting metadata, reused identities at different offsets
+and overlapping intervals fail. A permanent gap can be recorded even
+when no fragment metadata survived.
+
+Use `set_recovery` with the expected current state to confirm pending
+media, flag corruption, record a repair or declare a loss. Permanent
+loss preserves any original metadata. Changes to intervals, recovery
+or the earliest chat timestamp advance the revision atomically.
+
+## Reproduce the checks
+
+The tests use temporary, on-disk databases and synthetic fragment
+metadata. Run from the repository root without a live channel or login.
+
+```sh
+nix develop --quiet --no-update-lock-file .#ci --command cargo test --quiet --locked -p ephemerad --test recording
+```
