@@ -15,7 +15,7 @@ cargo run -q --locked -p ephemerad -- ~/.config/ephemera/config.toml
 
 The daemon takes one TOML file. Set `archive_dir` to a writable directory. The daemon creates missing directories and checks write access. Relative paths start at the directory containing the supplied config path. Use an absolute path for a dedicated archive volume and ensure it is mounted before startup. Restart after editing.
 
-The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](http://127.0.0.1:8787/health) to check for HTTP 200 and `{"status":"ok"}`. SIGTERM and Ctrl+C stop the listener and let active requests finish.
+The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](http://127.0.0.1:8787/health) to check for HTTP 200 and `{"status":"ok"}`. SIGTERM and Ctrl+C stop the listener and give active requests up to three seconds to finish before closing remaining connections.
 
 **The HTTP API has no authentication or transport encryption.** Keep the loopback default when using a local authenticated reverse proxy. For direct VPN access, bind to a specific VPN address and restrict the port to trusted peers with a firewall. Do not expose the listener to the Internet.
 

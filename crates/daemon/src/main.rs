@@ -1,16 +1,22 @@
 mod storage;
 
 use std::env;
+use std::future::IntoFuture;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use axum::{Json, Router, routing::get};
 use ephemera_api::Health;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,14 +89,23 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
     println!("Listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, app)
+    let (shutdown, shutdown_requested) = oneshot::channel();
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = terminate.recv() => {},
-                _ = interrupt.recv() => {},
-            }
+            let _ = shutdown_requested.await;
         })
-        .await?;
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        _ = terminate.recv() => {},
+        _ = interrupt.recv() => {},
+    }
+    let _ = shutdown.send(());
+    match timeout(SHUTDOWN_GRACE_PERIOD, server).await {
+        Ok(result) => result?,
+        Err(_) => eprintln!("ephemerad: shutdown deadline reached, closing remaining connections"),
+    }
     Ok(())
 }
 

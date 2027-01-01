@@ -9,5 +9,5 @@ publish.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 ephemera-api = { path = "../api" }
 serde.workspace = true
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

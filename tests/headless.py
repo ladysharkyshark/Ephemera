@@ -5,6 +5,7 @@ import json
 import os
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,8 +46,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 conn.close()
                 assert archive.is_dir() and not (root / "recordings").exists()
                 assert not list(archive.iterdir())
-                service.send_signal(stop)
-                assert service.wait(timeout=10) == 0
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as stalled:
+                    # Hold the first request open while the daemon drains its connections.
+                    stalled.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(stalled, selectors.EVENT_READ)
+                        assert not selector.select(timeout=0.2), "partial request was closed or answered"
+                    service.send_signal(stop)
+                    assert service.wait(timeout=10) == 0
             finally:
                 if service.poll() is None:
                     service.kill()
