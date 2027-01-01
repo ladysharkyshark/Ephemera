@@ -2,7 +2,7 @@
 //! never a second set of media bytes. Append to the live edge only. A new
 //! seek session can include earlier backfill without renumbering old URLs.
 
-use std::{fmt::Write, ops::Range, sync::Arc};
+use std::{fmt::Write, ops::Range, sync::Arc, time::Duration};
 
 use ephemera_api::playback::{
     AudioRendition, PlayableRange, PlaybackSession, PlaybackWindow, RecordingDetail,
@@ -10,6 +10,10 @@ use ephemera_api::playback::{
 };
 use ephemerad::recording::{AudioTrack, Recovery, SourceFile, SourceSnapshot, Video};
 use jiff::Timestamp;
+use tokio::time::Instant;
+
+// Allow a slow transfer and a retry before sealing the current live MPD.
+const GAP_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(super) struct Segment {
@@ -95,6 +99,12 @@ pub(super) struct Presentation {
     pub summary: RecordingSummary,
     periods: Vec<Period>,
     available_from: Timestamp,
+    pending_gap: Option<PendingGap>,
+}
+
+struct PendingGap {
+    deadline: Instant,
+    previous_revision: u64,
 }
 
 impl Presentation {
@@ -103,6 +113,7 @@ impl Presentation {
             summary: snapshot.summary.clone(),
             periods: Vec::new(),
             available_from: Timestamp::now(),
+            pending_gap: None,
         };
         view.extend(snapshot);
         view
@@ -140,14 +151,17 @@ impl Presentation {
         })
     }
 
-    pub fn cursor(&self) -> Option<(u64, i64)> {
+    pub fn cursor(&self, growing: bool) -> Option<(u64, i64)> {
         // Include the last video and a short overlap for independently
         // arriving audio. A fresh session always reads the full history.
         let last = self.periods.last()?.tracks[0].segments.last()?;
-        Some((
-            self.summary.revision,
-            (last.file.span.start - 30_000_000).max(0),
-        ))
+        // Revisit the withheld tail on timeout or finalization, even if
+        // there have been no further journal writes.
+        let revision = match &self.pending_gap {
+            Some(gap) if !growing || Instant::now() >= gap.deadline => gap.previous_revision,
+            _ => self.summary.revision,
+        };
+        Some((revision, (last.file.span.start - 30_000_000).max(0)))
     }
 
     pub fn extend(&mut self, mut snapshot: SourceSnapshot) {
@@ -155,7 +169,9 @@ impl Presentation {
         if let Some(last) = self.periods.last_mut() {
             last.refine_edge(&snapshot);
         }
-        self.summary = snapshot.summary;
+        let mut pending = self.pending_gap.take();
+        let now = Instant::now();
+        let can_wait = previous_len != 0 && snapshot.summary.growing;
         let mut skipped = 0;
         for interval in snapshot.timeline.intervals() {
             let span = &interval.broadcast_us;
@@ -181,6 +197,28 @@ impl Presentation {
             let Some(file) = snapshot.video.remove(&span.start) else {
                 continue;
             };
+            // Downloads can finish out of order. Publishing beyond a hole
+            // makes this window static and pins the next window's URLs, so
+            // a late fragment could never be appended to this session.
+            // Initial opens and explicit seeks still see all known windows.
+            if can_wait
+                && let Some(last) = self.periods.last()
+                && span.start - last.range.broadcast_us.end > skipped
+            {
+                // Release the whole withheld tail on timeout. A new hole
+                // beyond the previous snapshot gets its own deadline.
+                if self.summary.end_us.is_some_and(|end| span.start >= end) {
+                    pending = None;
+                }
+                let gap = pending.get_or_insert(PendingGap {
+                    deadline: now + GAP_WAIT,
+                    previous_revision: self.summary.revision,
+                });
+                if now < gap.deadline {
+                    self.pending_gap = pending;
+                    break;
+                }
+            }
             let format = Format::Video(meta.video.clone());
             let split = self.periods.last().is_none_or(|last| {
                 last.range.broadcast_us.end != span.start
@@ -227,6 +265,7 @@ impl Presentation {
                 );
             }
         }
+        self.summary = snapshot.summary;
         // A new live window has its own wall-clock origin. Keep it fixed
         // through refreshes, even when acquisition temporarily stalls.
         let latest = self.windows().next_back();

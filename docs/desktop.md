@@ -29,11 +29,13 @@ over HTTP. The daemon handles Kick access and owns the archive.
   behind the latest stored frame, or the beginning of the newest continuous
   window when less is available. This measures the recording's live edge.
   The original broadcast may be further ahead.
-- **Resume** opens the saved broadcast position. An unresolved hole splits
-  the recording into separate windows. At a hole, press Play to continue in
-  the next window or seek across it. A seek into missing time lands on the
-  next available video. Permanent losses are already removed from playback
-  time by the daemon.
+- **Resume** opens the saved broadcast position. If a live fragment arrives
+  late, the daemon gives it up to 15 seconds to fill the gap. Playback may
+  buffer during that wait. If the player shows **Gap in recording**, press
+  Play to skip to the next window or leave the player and choose **Resume**
+  to check for newly recovered footage. A seek into missing time lands on
+  the next available video. Permanent losses are already removed from
+  playback time by the daemon.
 
 ## Controls
 

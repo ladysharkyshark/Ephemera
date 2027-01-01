@@ -34,6 +34,8 @@ fps = 60 if hd else 25
 width, height = (1920, 1080) if hd else (320, 160)
 growth = None
 backfilling = True
+delayed = None
+release = threading.Event()
 
 
 def report(*args):
@@ -198,6 +200,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             number = int(name.removesuffix(".ts"))
             assert 0 <= number < count
+            if number == delayed:
+                assert release.wait(5)
             body = segments[number]
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -461,7 +465,7 @@ def validate_packets(url, manifest):
 
 
 def run():
-    global backfilling
+    global backfilling, initial, delayed
     assert api("/recordings") == []
     api("/subscriptions", "POST", {"url": "https://kick.com/example"})
 
@@ -516,6 +520,21 @@ def run():
     fails(416, first, headers={"Range": f"bytes={len(pinned)}-"})
     fails(404, urljoin(url, "0/0/0.m4s"))
     fails(404, urljoin(url, "0/0/9.m4s"))
+    # Complete the second of two new video requests first. Refresh the
+    # original manifest while the earlier request is still in flight.
+    delayed = initial
+    initial += 2
+    try:
+        wait_for(lambda: len(api(recording)["ranges"]) == 2, 4)
+        during = ET.fromstring(request(url)).get("type")
+    finally:
+        release.set()
+    wait_for(ready)
+    repaired = api("/playback/" + session["id"])
+    assert during == "dynamic"
+    assert repaired["ranges"] == api(recording)["ranges"]
+    assert len(repaired["windows"]) == 1
+    assert repaired["windows"][0]["playback_us"]["end"] == initial * 1_000_000
     play(url)
     wait_for(lambda: api(item)["status"] == "offline")
     manifest = ET.fromstring(request(url))

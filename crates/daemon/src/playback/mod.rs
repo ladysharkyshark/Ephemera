@@ -54,12 +54,16 @@ impl Session {
             }
             let directory = storage::recording(&api.directory, &self.broadcast.id)
                 .map_err(|_| StatusCode::GONE)?;
-            if let Some(snapshot) =
-                source_snapshot(&directory, &self.broadcast, view.cursor()).map_err(|_| INTERNAL)?
+            let growing = active.is_some();
+            if let Some(mut snapshot) =
+                source_snapshot(&directory, &self.broadcast, view.cursor(growing))
+                    .map_err(|_| INTERNAL)?
             {
+                snapshot.summary.growing = growing;
                 view.extend(snapshot);
+            } else {
+                view.summary.growing = growing;
             }
-            view.summary.growing = active.is_some();
         }
         Ok(view)
     }

@@ -137,6 +137,11 @@ keyframes and played through the live-to-static transition. A completed
 session selected Spanish commentary and sought to the final two seconds
 at frame 300 or 720.
 
+The fixture also holds one video response until the following fragment
+is on disk. It refreshes the original MPD during the gap, then releases
+the response and checks that the same session includes both fragments in
+order. The original MPD must stay dynamic throughout the retry.
+
 The test compares compressed H.264 and three AAC streams against their
 original transport packets at the start, second fragment and end. It checks
 presentation and decode timestamps within one output tick, including
