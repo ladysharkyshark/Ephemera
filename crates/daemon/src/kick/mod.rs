@@ -1,4 +1,4 @@
-//! Read-only Kick source validation. Issued URLs stay inside the daemon.
+//! Kick discovery for the daemon and probe. Issued URLs stay inside the daemon.
 
 mod media;
 
@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read};
 use std::time::Duration;
 
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use reqwest::{
     Client, RequestBuilder, Url,
     header::{COOKIE, HeaderValue},
@@ -15,16 +16,28 @@ use serde_json::Value;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-struct Broadcast {
-    id: String,
+pub(super) struct Broadcast {
+    pub id: String,
     master: Url,
-    channel_id: u64,
+    pub channel_id: u64,
+    pub start_utc_us: Option<i64>,
 }
 
 impl Broadcast {
-    fn renew(&self, next: Option<Self>) -> Result<Self> {
+    /// Check the selected media window before reporting a usable live
+    /// session. The subscription API must never expose either signed URL.
+    pub(super) async fn check_media(&self, client: &Client) -> Result<()> {
+        let source = media::select(client, &self.master).await?;
+        let window = media::window(client, &source).await?;
+        if window.end_list {
+            return Err("media playlist ended".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn renew(&self, next: Option<Self>) -> Result<Self> {
         let next = next.ok_or("broadcast ended")?;
         if next.channel_id != self.channel_id || next.id != self.id {
             return Err("broadcast changed, start a new recording".into());
@@ -33,24 +46,40 @@ impl Broadcast {
     }
 }
 
-fn channel_slug(input: &OsStr) -> Result<String> {
+pub(super) fn channel_slug(input: &OsStr) -> Result<String> {
     let value = input.to_str().ok_or("expected a Kick channel URL")?;
     let slug = value
         .strip_prefix("https://kick.com/")
         .or_else(|| value.strip_prefix("https://www.kick.com/"))
         .ok_or("expected a Kick channel URL")?;
     let slug = slug.strip_suffix('/').unwrap_or(slug);
-    if !(1..=25).contains(&slug.len())
-        || !slug
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    if !valid_slug(slug) {
         return Err("expected one Kick channel slug".into());
     }
     Ok(slug.to_ascii_lowercase())
 }
 
-fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>> {
+pub(super) fn valid_slug(slug: &str) -> bool {
+    (1..=25).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn start_time(value: &str) -> Option<i64> {
+    // Kick's /info endpoint gives UTC wall time without a zone. Honor
+    // explicit offsets as well, independently of the daemon's local zone.
+    let timestamp = value
+        .parse::<Timestamp>()
+        .or_else(|_| {
+            let utc = DateTime::strptime("%Y-%m-%d %H:%M:%S", value)?;
+            TimeZone::UTC.to_timestamp(utc)
+        })
+        .ok()?;
+    Some(timestamp.as_microsecond())
+}
+
+pub(super) fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>> {
     if info["slug"] != channel {
         return Err("unexpected channel in Kick response".into());
     }
@@ -63,8 +92,13 @@ fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>> {
     }
     let id = stream["vod_id"]
         .as_str()
-        .filter(|id| !id.trim().is_empty())
-        .ok_or("missing broadcast ID")?;
+        .filter(|id| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or("invalid or missing broadcast ID")?;
     let master = media::master_url(
         info["playback_url"]
             .as_str()
@@ -74,6 +108,7 @@ fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>> {
         id: id.to_owned(),
         master,
         channel_id: info["id"].as_u64().ok_or("missing channel ID")?,
+        start_utc_us: stream["start_time"].as_str().and_then(start_time),
     }))
 }
 
@@ -136,7 +171,7 @@ fn verify_viewer(page: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn discover(
+pub(super) async fn discover(
     client: &Client,
     channel: &str,
     cookie: Option<&HeaderValue>,
@@ -177,15 +212,19 @@ async fn vod_status(client: &Client, live: &Broadcast) -> Result<&'static str> {
     })
 }
 
-async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<()> {
-    let client = Client::builder()
+pub(super) fn client() -> Result<Client> {
+    Client::builder()
         .user_agent(concat!("Ephemera/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| "media client initialization failed")?;
+        .map_err(|_| "media client initialization failed".into())
+}
+
+async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<()> {
+    let client = client()?;
     let Some(live) = discover(&client, channel, cookie).await? else {
         println!("Channel info HTTP 200, offline");
         return if hd {
@@ -204,6 +243,7 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
         Err(error) => println!("VOD unknown ({error})"),
     }
     let mut source = source?;
+    source.report();
     let start = Instant::now();
     // Check a fresh master beyond the one-minute guest quality transition.
     let refresh_at = Duration::from_secs(75);
@@ -217,6 +257,7 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
         if !refreshed && start.elapsed() >= refresh_at {
             let next = live.renew(discover(&client, channel, cookie).await?)?;
             let renewal = media::select(&client, &next.master).await?;
+            renewal.report();
             println!(
                 "Same broadcast, master URL changed {}, rendition URL changed {}",
                 live.master != next.master,
@@ -382,6 +423,37 @@ mod tests {
             "https://kick.com/user/videos",
         ] {
             assert!(channel_slug(OsStr::new(url)).is_err());
+        }
+    }
+
+    #[test]
+    fn broadcast_start_honors_utc_and_offsets() {
+        assert_eq!(start_time("1970-01-01 00:00:07"), Some(7_000_000));
+        assert_eq!(
+            start_time("1970-01-01T01:00:07.123456+01:00"),
+            Some(7_123_456)
+        );
+        for invalid in ["", "1970-02-31 01:02:03", "1970-01-01", "private"] {
+            assert_eq!(start_time(invalid), None);
+        }
+    }
+
+    #[test]
+    fn reject_broadcast_ids_that_could_escape_the_archive() {
+        for id in [
+            "../outside",
+            "/absolute",
+            ".",
+            "..",
+            "private?token=x",
+            "a\\b",
+        ] {
+            let info = json!({
+                "slug": "example", "id": 42,
+                "livestream": {"is_live": true, "vod_id": id},
+                "playback_url": "https://test.playback.live-video.net/master.m3u8"
+            });
+            assert!(broadcast(&info, "example").is_err());
         }
     }
 

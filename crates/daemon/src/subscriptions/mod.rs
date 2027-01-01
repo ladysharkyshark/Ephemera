@@ -1,0 +1,264 @@
+//! The daemon owns edits and monitoring. An HTTP request or event stream can
+//! go away without cancelling an accepted edit or an active broadcast.
+
+mod monitor;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+
+use axum::extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection};
+use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
+use ephemera_api::{NewSubscription, Subscription, SubscriptionEdit, SubscriptionStatus};
+use futures_util::stream;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::kick;
+
+type Snapshot = BTreeMap<String, Subscription>;
+
+#[derive(Clone)]
+struct Api {
+    commands: mpsc::Sender<Command>,
+    current: watch::Receiver<Snapshot>,
+}
+
+enum Edit {
+    Create(bool),
+    Update(bool),
+    Delete,
+}
+
+struct Command {
+    channel: String,
+    edit: Edit,
+    reply: oneshot::Sender<Response>,
+}
+
+impl Api {
+    async fn edit(&self, channel: String, edit: Edit) -> Response {
+        let (reply, result) = oneshot::channel();
+        let command = Command {
+            channel,
+            edit,
+            reply,
+        };
+        if self.commands.send(command).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        result
+            .await
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+    }
+}
+
+async fn list(State(api): State<Api>) -> Json<Vec<Subscription>> {
+    Json(api.current.borrow().values().cloned().collect())
+}
+
+async fn item(
+    State(api): State<Api>,
+    Path(channel): Path<String>,
+) -> Result<Json<Subscription>, StatusCode> {
+    api.current
+        .borrow()
+        .get(&channel)
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn create(
+    State(api): State<Api>,
+    body: Result<Json<NewSubscription>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+    // Deserialization errors can include private strings from a bad request.
+    let Json(input) = body.map_err(|error| error.status())?;
+    let Ok(channel) = kick::channel_slug(OsStr::new(&input.url)) else {
+        return Ok((StatusCode::BAD_REQUEST, "expected a Kick channel URL").into_response());
+    };
+    Ok(api.edit(channel, Edit::Create(input.enabled)).await)
+}
+
+async fn update(
+    State(api): State<Api>,
+    Path(channel): Path<String>,
+    body: Result<Json<SubscriptionEdit>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+    let Json(input) = body.map_err(|error| error.status())?;
+    Ok(api.edit(channel, Edit::Update(input.enabled)).await)
+}
+
+async fn delete(State(api): State<Api>, Path(channel): Path<String>) -> Response {
+    api.edit(channel, Edit::Delete).await
+}
+
+async fn events(State(api): State<Api>) -> impl IntoResponse {
+    // Every event is a full snapshot. A slow client can skip intermediate
+    // updates without missing a deletion or blocking the monitor.
+    let mut current = api.current;
+    current.mark_changed();
+    let updates = stream::unfold(current, |mut current| async move {
+        current.changed().await.ok()?;
+        let view = current
+            .borrow_and_update()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let event = Event::default().event("subscriptions").json_data(view);
+        Some((event, current))
+    });
+    Sse::new(updates).keep_alive(KeepAlive::default())
+}
+
+fn initial(channel: &str, enabled: bool) -> Subscription {
+    Subscription {
+        channel: channel.to_owned(),
+        enabled,
+        status: if enabled {
+            SubscriptionStatus::Checking
+        } else {
+            SubscriptionStatus::Disabled
+        },
+        broadcast_id: None,
+        error: None,
+        retry_after_seconds: None,
+    }
+}
+
+pub(super) fn open(
+    directory: PathBuf,
+    client: impl monitor::Feed + Clone,
+    mut stop: oneshot::Receiver<()>,
+) -> std::io::Result<(Router, impl Future<Output = ()>)> {
+    let mut settings = store::load(&directory)?;
+    let snapshot: Snapshot = settings
+        .iter()
+        .map(|(channel, &enabled)| (channel.clone(), initial(channel, enabled)))
+        .collect();
+    let (updates, current) = watch::channel(snapshot);
+    let (commands, mut requests) = mpsc::channel::<Command>(32);
+    let app = Router::new()
+        .route("/subscriptions", get(list).post(create))
+        .route(
+            "/subscriptions/kick/{channel}",
+            get(item).patch(update).delete(delete),
+        )
+        .route("/events", get(events))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(Api { commands, current });
+
+    let manage = async move {
+        let start = |channel: &str| {
+            monitor::start(
+                channel.to_owned(),
+                directory.clone(),
+                client.clone(),
+                updates.clone(),
+            )
+        };
+        let mut workers = BTreeMap::new();
+        for (channel, enabled) in &settings {
+            if *enabled {
+                workers.insert(channel.clone(), start(channel));
+            }
+        }
+        loop {
+            let command = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                command = requests.recv() => command,
+            };
+            let Some(Command {
+                channel,
+                edit,
+                reply,
+            }) = command
+            else {
+                break;
+            };
+            let old = settings.get(&channel).copied();
+            let next = match (&edit, old) {
+                (Edit::Create(_), Some(_)) => {
+                    let _ = reply.send(StatusCode::CONFLICT.into_response());
+                    continue;
+                }
+                (Edit::Update(_) | Edit::Delete, None) => {
+                    let _ = reply.send(StatusCode::NOT_FOUND.into_response());
+                    continue;
+                }
+                (Edit::Create(enabled) | Edit::Update(enabled), _) => Some(*enabled),
+                (Edit::Delete, _) => None,
+            };
+            if next != old {
+                // Persist before publishing. Serialize edits even if the
+                // requesting client disconnects partway through the write.
+                let mut proposed = settings.clone();
+                match next {
+                    Some(enabled) => {
+                        proposed.insert(channel.clone(), enabled);
+                    }
+                    None => {
+                        proposed.remove(&channel);
+                    }
+                }
+                let root = directory.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    store::save(&root, &proposed).map(|()| proposed)
+                })
+                .await;
+                let Ok(Ok(saved)) = saved else {
+                    let _ = reply.send(
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "subscription write failed",
+                        )
+                            .into_response(),
+                    );
+                    continue;
+                };
+                settings = saved;
+                if let Some(worker) = workers.remove(&channel) {
+                    worker.stop().await;
+                }
+                match next {
+                    Some(enabled) => {
+                        updates.send_modify(|view| {
+                            view.insert(channel.clone(), initial(&channel, enabled));
+                        });
+                        if enabled {
+                            workers.insert(channel.clone(), start(&channel));
+                        }
+                    }
+                    None => {
+                        updates.send_modify(|view| {
+                            view.remove(&channel);
+                        });
+                    }
+                }
+            }
+            let response = match edit {
+                Edit::Create(_) => (
+                    StatusCode::CREATED,
+                    [(header::LOCATION, format!("/subscriptions/kick/{channel}"))],
+                    Json(updates.borrow()[&channel].clone()),
+                )
+                    .into_response(),
+                Edit::Update(_) => Json(updates.borrow()[&channel].clone()).into_response(),
+                Edit::Delete => StatusCode::NO_CONTENT.into_response(),
+            };
+            let _ = reply.send(response);
+        }
+        drop(requests);
+        for worker in workers.into_values() {
+            worker.stop().await;
+        }
+    };
+    Ok((app, manage))
+}

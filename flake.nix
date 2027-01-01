@@ -9,6 +9,8 @@
       workspaceTools = with pkgs; [
         cargo rustc rustfmt clippy git coreutils pkg-config sqlite
       ];
+      # Both shells run the loopback HTTP and SSE tests with Python's standard library.
+      headlessTools = workspaceTools ++ [ pkgs.python3 ];
       gst = pkgs.gst_all_1;
       # GStreamer bindings are only used by the playback experiments.
       python = pkgs.python3.withPackages (ps: [ ps.pygobject3 ps.gst-python ]);
@@ -17,11 +19,11 @@
       ];
     in {
       devShells.x86_64-linux.kick = pkgs.mkShell {
-        packages = workspaceTools ++ (with pkgs; [ firefox ffmpeg-full python3 ruff ]);
+        packages = headlessTools ++ (with pkgs; [ firefox ffmpeg-full ruff ]);
       };
 
       devShells.x86_64-linux.ci = pkgs.mkShell {
-        packages = workspaceTools ++ [ pkgs.python3 ];
+        packages = headlessTools;
       };
 
       devShells.x86_64-linux.default = pkgs.mkShell {

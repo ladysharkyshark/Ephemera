@@ -23,6 +23,17 @@ pub(super) struct Source {
     pub playlist: Url,
     pub height: u64,
     pub width: u64,
+    pub frame_rate: f64,
+    pub audio_declarations: usize,
+}
+
+impl Source {
+    pub fn report(&self) {
+        println!(
+            "Master HTTP 200, selected {}x{} at {:.3} fps, {} audio declarations",
+            self.width, self.height, self.frame_rate, self.audio_declarations
+        );
+    }
 }
 
 fn checked(url: Url) -> Result<Url> {
@@ -87,14 +98,12 @@ pub(super) async fn select(client: &Client, url: &Url) -> Result<Source> {
         .iter()
         .filter(|a| a.media_type == AlternativeMediaType::Audio)
         .count();
-    println!(
-        "Master HTTP 200, selected {resolution} at {:.3} fps, {audio} audio declarations",
-        selected.frame_rate.unwrap_or_default()
-    );
     Ok(Source {
         playlist: resolve(url, &selected.uri)?,
         width: resolution.width,
         height: resolution.height,
+        frame_rate: selected.frame_rate.unwrap_or_default(),
+        audio_declarations: audio,
     })
 }
 
@@ -345,6 +354,8 @@ slow.m3u8
             playlist: master_url("https://cdn.live-video.net/media.m3u8").unwrap(),
             width: 1920,
             height: 1080,
+            frame_rate: 60.0,
+            audio_declarations: 0,
         };
         let mut streams = serde_json::json!({"streams":[
             {"codec_type":"video", "width":1920, "height":1080, "avg_frame_rate":"60000/1001", "nb_read_frames":"120"},
@@ -369,6 +380,8 @@ slow.m3u8
             playlist: master_url("https://cdn.live-video.net/media.m3u8").unwrap(),
             width: 3840,
             height: 2160,
+            frame_rate: 120.0,
+            audio_declarations: 0,
         };
         let streams = br#"{"streams":[{"codec_type":"video","width":3840,"height":2160,
             "avg_frame_rate":"120/1","nb_read_frames":"240"}]}"#;

@@ -3,8 +3,9 @@
 The daemon's [recording module](../crates/daemon/src/recording/mod.rs)
 keeps a SQLite journal beside each working recording. Capture, playback
 and chat can use the same timeline even when video arrives out of order.
-The health service and Kick probe never create a journal. Automatic
-capture is still planned.
+[Subscription monitoring](subscriptions.md) opens a journal when Kick
+reports a live broadcast. The standalone discovery probe leaves the
+archive untouched. Saving source fragments is still planned.
 
 ## Saving and resuming
 
