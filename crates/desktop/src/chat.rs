@@ -183,6 +183,17 @@ impl Replay {
 }
 
 impl Watch {
+    #[cfg(feature = "hardware-check")]
+    pub fn visible_lines(&self) -> usize {
+        if self.chat_open() && self.media.is_some() {
+            self.chat
+                .lines(&self.chat_span(), self.progress.chat.hide_deleted)
+                .len()
+        } else {
+            0
+        }
+    }
+
     pub fn chat_open(&self) -> bool {
         self.progress
             .chat

@@ -29,6 +29,8 @@ impl GstObjectImpl for Hook {}
 
 impl TracerImpl for Hook {
     fn bin_add_pre(&self, _: u64, _: &gst::Bin, element: &gst::Element) {
+        #[cfg(feature = "hardware-check")]
+        crate::hardware::track(element);
         // The automatic threshold in 1.28.9 is ten seconds even for
         // a dynamic MPD. A flushing rate seek three seconds from live
         // would stop the player until seven more seconds arrive.

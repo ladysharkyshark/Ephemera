@@ -3,6 +3,8 @@ mod chat;
 mod client;
 mod clock;
 mod controls;
+#[cfg(feature = "hardware-check")]
+mod hardware;
 mod history;
 mod look;
 mod view;
@@ -43,7 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     gstreamer::glib::set_application_name("Ephemera");
     gstreamer::init()?;
     let _buffering = gstreamer::glib::Object::new::<buffering::DashBuffering>();
-    iced::application(move || App::new(server.clone()), App::update, App::view)
+    let update = App::update;
+    #[cfg(feature = "hardware-check")]
+    let update = hardware::observe(update);
+    iced::application(move || App::new(server.clone()), update, App::view)
         .title("Ephemera")
         .subscription(App::subscription)
         .theme(|_: &App| look::theme())
@@ -153,6 +158,8 @@ struct App {
 impl App {
     fn new(server: Server) -> (Self, Task<Message>) {
         let tasks = Task::batch([
+            #[cfg(feature = "hardware-check")]
+            hardware::commands(),
             Task::perform(server.clone().library(), Message::Recordings),
             Task::perform(server.clone().storage(), Message::Capacity),
             Task::run(server.clone().events(), Message::Channels),

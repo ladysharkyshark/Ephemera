@@ -87,6 +87,11 @@
         packages = workspaceTools ++ desktopTools ++ [ python pkgs.ffmpeg ];
       });
 
+      # The physical playback check uses the host compositor and sound server.
+      devShells.x86_64-linux.hardware = pkgs.mkShell (playback // {
+        packages = headlessTools ++ (with pkgs; [ wayland libxkbcommon gst.gstreamer.bin ffmpeg ]);
+      });
+
       devShells.x86_64-linux.default = pkgs.mkShell (playback // {
         packages = (with pkgs; [
           python
