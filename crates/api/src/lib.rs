@@ -45,6 +45,19 @@ pub enum SubscriptionError {
     Media,
 }
 
+/// Verified source bytes and unresolved time in the observed live windows.
+/// Separate audio playlists have their own clocks and fragment boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureStatus {
+    pub video_fragments: i64,
+    pub audio_fragments: i64,
+    pub stored_bytes: i64,
+    pub video_gap_us: i64,
+    pub audio_gap_us: i64,
+    pub degraded_fragments: i64,
+    pub unavailable_audio: i64,
+}
+
 /// The same public view is returned by HTTP and sent in SSE snapshots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
@@ -54,4 +67,6 @@ pub struct Subscription {
     pub broadcast_id: Option<String>,
     pub error: Option<SubscriptionError>,
     pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureStatus>,
 }

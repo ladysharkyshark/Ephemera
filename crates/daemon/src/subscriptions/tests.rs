@@ -28,11 +28,14 @@ impl monitor::Feed for Script {
         reply.await.unwrap()
     }
 
-    async fn check_media(&self, live: &Broadcast) -> Result<(), SubscriptionError> {
+    async fn check_media(
+        &self,
+        live: &Broadcast,
+    ) -> Result<Option<kick::capture::Selection>, SubscriptionError> {
         if live.id == "expired" {
             return Err(SubscriptionError::Media);
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -197,7 +200,7 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     fs::create_dir_all(&foreign).unwrap();
     File::create_new(fresh.join("journal.sqlite3")).unwrap();
     let db = rusqlite::Connection::open(foreign.join("journal.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
+    db.pragma_update(None, "user_version", 3).unwrap();
     let (send, mut polls) = mpsc::unbounded_channel();
     let (updates, view) = watch::channel(Snapshot::from([(
         "example".into(),
@@ -217,7 +220,7 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     worker.stop().await;
 }

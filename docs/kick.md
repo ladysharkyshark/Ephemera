@@ -91,7 +91,7 @@ change can also prevent confirmation.
    packet alignment, then sends the bytes to ffprobe over stdin.
 4. Resolve the channel again after 75 seconds. Compare both channel and
    broadcast IDs before accepting a replacement master. A changed ID starts
-   a new recording in the planned recorder. The probe stops at that boundary.
+   a new recording during [automatic capture](capture.md). The probe stops at that boundary.
    In continuous mode it skips previously decoded sequences and fails on a
    missing segment or a sequence rollback. A refresh at six seconds once
    returned the same master and a different rendition URL. A URL change

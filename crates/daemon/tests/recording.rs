@@ -1,9 +1,12 @@
+use std::fs;
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
 use std::sync::Barrier;
 use std::thread;
 
 use ephemerad::recording::{
     AudioTrack, BroadcastId, Fragment, FragmentId, Interval, Journal, PlayableRange, Position,
-    Quality, Recording, Recovery, Result, Source, Video,
+    Quality, Recording, Recovery, Result, Source, SourceFragment, Video,
 };
 use tempfile::tempdir;
 
@@ -55,6 +58,252 @@ fn segment(start: i64, sequence: u64) -> Interval {
         }),
         recovery: Recovery::Verified,
     }
+}
+
+fn save(journal: &mut Journal, start: i64, bytes: &[u8]) -> Result<()> {
+    let interval = segment(start, start as u64 / 2);
+    journal.save_source(
+        interval.broadcast_us,
+        SourceFragment::Video(interval.fragment.unwrap()),
+        bytes,
+    )
+}
+
+#[test]
+fn terminated_source_writer_recovers_only_complete_bytes() -> Result<()> {
+    let bytes = vec![0x47; 512 * 1024];
+    if let Some(path) = std::env::var_os("EPHEMERA_TEST_WRITER") {
+        let mut journal = Journal::open(path.as_ref(), &recording().broadcast)?;
+        return save(&mut journal, 2, &bytes);
+    }
+
+    for finish in [None, Some("part"), Some("ts")] {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), recording())?;
+        journal.observe_window("video", None, "main", Some(0..6 * SECOND))?;
+        save(&mut journal, 0, b"first")?;
+        save(&mut journal, 4, b"last")?;
+        drop(journal);
+
+        // SIGXFSZ kills a real writer inside write_all, after its SQLite
+        // intent but before rename. The limit exceeds all database writes.
+        let child = Command::new("bash")
+            .args([
+                "-c",
+                r#"ulimit -c 0 && ulimit -f 256 && exec "$@""#,
+                "writer",
+            ])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "terminated_source_writer_recovers_only_complete_bytes",
+            ])
+            .env("EPHEMERA_TEST_WRITER", dir.path())
+            .output()?;
+        assert!(child.status.signal().is_some(), "{child:?}");
+        let final_path = dir.path().join("source/video-2000000.ts");
+        let part = final_path.with_extension("part");
+        assert!(!final_path.exists());
+        assert_eq!(part.metadata()?.len(), 256 * 1024);
+        let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
+        assert!(journal.timeline().is_err());
+        assert!(journal.capture_status().is_err());
+        let db = rusqlite::Connection::open(dir.path().join("journal.sqlite3"))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT recovery FROM intervals WHERE start_us = 2000000",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "pending"
+        );
+        drop(db);
+        if let Some(ext) = finish {
+            // Also replay interruptions after the full write and after rename.
+            fs::write(&part, &bytes)?;
+            if ext == "ts" {
+                fs::rename(&part, &final_path)?;
+            }
+        }
+        journal.reconcile_sources()?;
+        assert!(!part.exists());
+        if finish.is_none() {
+            assert_eq!(
+                journal.timeline()?.intervals()[1].recovery,
+                Recovery::Corrupt
+            );
+            assert_eq!(journal.capture_status()?.video_gap_us, 2 * SECOND);
+            assert_eq!(journal.timeline()?.ranges().len(), 2);
+            assert!(!final_path.exists());
+            save(&mut journal, 2, &bytes)?;
+            assert_eq!(
+                journal.timeline()?.intervals()[1].recovery,
+                Recovery::Repaired
+            );
+        } else {
+            assert_eq!(
+                journal.timeline()?.intervals()[1].recovery,
+                Recovery::Verified
+            );
+        }
+        assert_eq!(journal.timeline()?.ranges()[0].broadcast_us, 0..6 * SECOND);
+        assert_eq!(journal.capture_status()?.video_gap_us, 0);
+        assert_eq!(fs::read(final_path)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_and_same_size_corrupt_sources_reopen_as_repairable_gaps() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), recording())?;
+    journal.observe_window("video", None, "main", Some(0..6 * SECOND))?;
+    for start in [4, 0, 2] {
+        save(&mut journal, start, b"good")?;
+    }
+    drop(journal);
+    let sources = dir.path().join("source");
+    fs::write(sources.join("video-0.ts"), b"oops")?;
+    fs::remove_file(sources.join("video-4000000.ts"))?;
+    fs::write(sources.join("unrelated.part"), b"keep")?;
+    let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
+    journal.check_next_source()?;
+    assert!(!journal.has_source("video", 4 * SECOND)?);
+    assert!(journal.timeline().is_err());
+    assert!(journal.capture_status().is_err());
+    journal.reconcile_sources()?;
+    let status = journal.capture_status()?;
+    assert_eq!((status.video_gap_us, status.stored_bytes), (4 * SECOND, 4));
+    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite3"))?;
+    let gaps = db
+        .prepare(
+            "SELECT start_us, end_us FROM source_gaps WHERE track = 'video' ORDER BY start_us",
+        )?
+        .query_map([], |row| Ok(row.get::<_, i64>(0)?..row.get::<_, i64>(1)?))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(gaps, [0..2 * SECOND, 4 * SECOND..6 * SECOND]);
+    assert_eq!(
+        journal.timeline()?.ranges()[0].broadcast_us,
+        2 * SECOND..4 * SECOND
+    );
+    assert!(save(&mut journal, 0, b"other bytes").is_err());
+    save(&mut journal, 0, b"good")?;
+    save(&mut journal, 4, b"good")?;
+    assert!(!db.prepare("SELECT 1 FROM source_gaps")?.exists([])?);
+    let revision = journal.timeline()?.revision;
+    drop(journal);
+    let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
+    journal.reconcile_sources()?;
+    assert_eq!(journal.timeline()?.revision, revision);
+    assert_eq!(journal.capture_status()?.video_fragments, 3);
+    assert_eq!(fs::read(sources.join("unrelated.part"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn later_program_time_resolves_rounding_in_either_download_order() -> Result<()> {
+    for order in [[0, 1], [1, 0]] {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), recording())?;
+        journal.observe_window("video", None, "main", Some(0..3_967_000))?;
+        for i in order {
+            let span = if i == 0 {
+                0..1_967_333
+            } else {
+                1_967_000..3_967_000
+            };
+            let fragment = segment(i * 2, i as u64).fragment.unwrap();
+            journal.save_source(span, SourceFragment::Video(fragment), b"video")?;
+        }
+        let timeline = journal.timeline()?;
+        assert_eq!(timeline.intervals()[0].broadcast_us.end, 1_967_000);
+        assert_eq!(timeline.intervals()[1].broadcast_us.start, 1_967_000);
+        assert_eq!(timeline.ranges()[0].broadcast_us, 0..3_967_000);
+        assert_eq!(journal.capture_status()?.video_gap_us, 0);
+        assert!(save(&mut journal, 1, b"overlap").is_err());
+        assert_eq!(journal.timeline()?.revision, timeline.revision);
+    }
+    Ok(())
+}
+
+#[test]
+fn unowned_destination_and_staging_files_are_preserved() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), recording())?;
+    journal.observe_window("video", None, "main", Some(0..4 * SECOND))?;
+    for (start, extension) in [(0, "part"), (2, "ts")] {
+        let path = dir
+            .path()
+            .join(format!("source/video-{}.{}", start * SECOND, extension));
+        fs::write(&path, b"existing data")?;
+        assert!(save(&mut journal, start, b"new bytes").is_err());
+        assert_eq!(fs::read(&path)?, b"existing data");
+    }
+    assert!(journal.timeline()?.intervals().is_empty());
+    assert_eq!(journal.capture_status()?.stored_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn new_live_media_can_arrive_while_verifying_older_history() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), recording())?;
+    journal.observe_window("video", None, "main", Some(0..4 * SECOND))?;
+    assert_eq!(
+        journal.observe_quality(2160, 3840, 60_000)?,
+        Quality::Source
+    );
+    save(&mut journal, 0, b"first")?;
+    save(&mut journal, 2, b"second")?;
+    drop(journal);
+    let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
+    assert_eq!(
+        journal.observe_quality(2160, 3840, 30_000)?,
+        Quality::Degraded
+    );
+    assert_eq!(
+        journal.observe_quality(1080, 1920, 120_000)?,
+        Quality::Degraded
+    );
+    assert_eq!(
+        journal.observe_quality(2160, 3840, 60_000)?,
+        Quality::Source
+    );
+    journal.check_next_source()?;
+    journal.observe_window("video", None, "main", Some(2 * SECOND..6 * SECOND))?;
+    save(&mut journal, 4, b"new live data")?;
+    assert!(journal.timeline().is_err());
+    journal.check_next_source()?;
+    assert_eq!(journal.capture_status()?.video_gap_us, 0);
+    assert_eq!(journal.timeline()?.ranges()[0].broadcast_us, 0..6 * SECOND);
+    Ok(())
+}
+
+#[test]
+fn version_one_upgrades_only_after_matching_the_broadcast() -> Result<()> {
+    let dir = tempdir()?;
+    let db = rusqlite::Connection::open(dir.path().join("journal.sqlite3"))?;
+    db.execute_batch(include_str!("../src/recording/schema.sql"))?;
+    db.execute(
+        "INSERT INTO recording VALUES(1,'kick','broadcast-1',100,200,NULL,7)",
+        [],
+    )?;
+    let mut wrong = recording().broadcast;
+    wrong.id = "another".into();
+    assert!(Journal::open(dir.path(), &wrong).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        1
+    );
+    let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
+    assert_eq!(journal.recording().platform_start_utc_us, 100);
+    assert_eq!(journal.timeline()?.revision, 7);
+    assert_eq!(journal.capture_status()?.stored_bytes, 0);
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
 }
 
 #[test]
@@ -370,12 +619,12 @@ fn missing_and_incompatible_journals_are_never_silently_initialized() -> Result<
     let db = rusqlite::Connection::open(path)?;
     db.execute_batch("CREATE TABLE other (id INTEGER PRIMARY KEY)")?;
     assert!(Journal::create(dir.path(), recording()).is_err());
-    db.pragma_update(None, "user_version", 2)?;
+    db.pragma_update(None, "user_version", 3)?;
     assert!(Journal::open(dir.path(), &recording().broadcast).is_err());
     assert!(Journal::create(dir.path(), recording()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        2
+        3
     );
     Ok(())
 }
