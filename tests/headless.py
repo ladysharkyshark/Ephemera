@@ -58,14 +58,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 if service.poll() is None:
                     service.kill()
 
-    # A failed startup should leave existing data intact and identify the problem.
-    occupied = config.parent / "occupied"
-    occupied.write_text("preserve me")
+    # Invalid configurations should identify the problem.
     for contents, expected in [
         (None, "config"),
         ("[broken", "config"),
         ('archive_dir = ""', "archive_dir"),
-        ('archive_dir = "occupied"', "archive_dir"),
         ('archive_dir = "recordings"\nlisten = "bogus"', "listen"),
         ('archive_dir = "recordings"\nlistne = "0.0.0.0:80"', "listne"),
     ]:
@@ -77,4 +74,29 @@ with tempfile.TemporaryDirectory() as tmp:
             [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
         )
         assert result.returncode == 1 and expected in result.stderr, result
-        assert occupied.read_text() == "preserve me"
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+        endpoint = f"{address[0]}:{address[1]}"
+        config.write_text(f'listen = "{endpoint}"\narchive_dir = "unused"\n')
+        result = subprocess.run(
+            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+        )
+        assert result.returncode == 1 and f"bind {endpoint}" in result.stderr, result
+        assert not result.stdout, result
+        assert not (config.parent / "unused").exists(), "bind failure created archive directory"
+
+    # A storage error should preserve the file and release the listener.
+    occupied = config.parent / "occupied"
+    occupied.write_text("preserve me")
+    config.write_text(f'listen = "{endpoint}"\narchive_dir = "occupied"\n')
+    result = subprocess.run(
+        [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+    )
+    assert result.returncode == 1 and "archive_dir" in result.stderr, result
+    assert not result.stdout, result
+    assert occupied.read_text() == "preserve me"
+    with socket.socket() as listener:
+        listener.bind(address)

@@ -24,7 +24,7 @@ The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](h
 The default shell includes Codex and the media experiments. The smaller CI shell checks the Rust workspace without the desktop or media stacks.
 
 ```sh
-nix develop .#ci --command bash tests/check.sh
+nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh
 ```
 
 This checks formatting, builds the locked workspace, runs Clippy and unit tests, and exercises a real process with display variables removed. The process test uses an ephemeral loopback port, stops the daemon, restarts on the same port and checks failure cases. Python is only needed for testing. The daemon can run outside Nix with its linked system libraries.

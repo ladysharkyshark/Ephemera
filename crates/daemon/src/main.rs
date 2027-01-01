@@ -66,20 +66,20 @@ async fn main() -> ExitCode {
 
 async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load(path).map_err(|e| format!("config {}: {e}", path.display()))?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| format!("bind {}: {e}", config.listen))?;
     storage::prepare(&config.archive_dir)
         .map_err(|e| format!("archive_dir {}: {e}", config.archive_dir.display()))?;
 
-    let address = config.listen;
+    let address = listener.local_addr()?;
     if !address.ip().is_loopback() {
         eprintln!(
             "Warning: unauthenticated HTTP on {address}. Restrict access to trusted clients."
         );
     }
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|e| format!("bind {address}: {e}"))?;
     let app = Router::new().route(
         "/health",
         get(async || {
@@ -88,7 +88,7 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             })
         }),
     );
-    println!("Listening on http://{}", listener.local_addr()?);
+    println!("Listening on http://{address}");
     let (shutdown, shutdown_requested) = oneshot::channel();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
