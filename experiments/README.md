@@ -72,3 +72,48 @@ The pinned remux run also delivered all 720 frames, with 26.8 ms near the switch
 The [Nix measurements](nix-results.txt) used GStreamer 1.28.9, FFmpeg 9.1 and Rust 1.100.1. Codex CLI 0.180.0 launched with `codex --version`. The cloud had no system Nix store. We used a temporary relocated store with PRoot and passed its physical Rust sysroot to rustc because the virtual path failed standard-library discovery. This workaround is specific to the test host. Use the ordinary commands above on NixOS. PRoot introduces timing overhead, so compare frame counts and completion before interpreting latency differences across hosts.
 
 On both GStreamer versions the explicit timeline case with eight initial segments ended at 144 of 360 frames. The final command in the playback list intentionally reproduces this failure and exits 1 on incomplete output. The constant-duration cases completed on both versions, with timing outliers. The archive check passed on both FFmpeg versions.
+
+## Kick discovery (#3)
+
+Run from the repository root. The first two commands inspect files offline. The
+last one makes three anonymous GET requests without following redirects. The
+probe uses Python's standard library in the development shell.
+
+```sh
+nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py experiments/fixtures/kick.json
+nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py logs/*.har
+nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py --public xqc
+```
+
+Keep HARs local under ignored `logs/`. They may include account access and
+signed media URLs. The synthetic HAR subset should show matching IDs, a
+matching master and one 1080p media playlist with one segment. The inspector
+assumes requests in chronological order and absolute variant URLs. A missing
+match can mean an incomplete capture. Header presence alone cannot establish
+viewer entitlement or whether the browser was signed in.
+
+### Initial observations
+
+- On December 31, 2026 the xQc browser capture showed HTTP 200 for
+  `GET web.kick.com/api/v1/channels/{slug}/livestream`. The value of
+  `data.livestream.id` matched both the identifier in
+  `POST /api/v1/stream/{id}/playback` and the response's `video_session.video_id`.
+  The POST carried authorization. Check ID stability across reconnects.
+- The host, path and token in `playback_url.live` matched the HLS master
+  request. The master and three media playlist requests returned 200.
+  Five H.264 variants advertised AAC, topping out at 1920×1080 at 60 fps
+  and about 8.78 Mbit/s. There were no separate AUDIO declarations.
+  Two media requests matched the 640×360 variant. Count actual tracks
+  from media samples before concluding that the audio mixes are identical.
+- At 01:34 UTC on January 1, 2027, anonymous Python 3.14.11 requests for
+  xqc and kick each returned 403 on the channel page, legacy v2 channel
+  metadata and web v1 livestream lookup. Neither channel's current status
+  was established. Treat access failures separately from offline responses.
+  A separate anonymous request for the unsigned DVR playlist returned 403.
+  The playback response included live, DVR and VOD fields. Availability of
+  earlier footage remains unknown.
+- Compare signed-out live and offline browser sessions next. Verify a short
+  media read, reconnect and URL refresh within one broadcast. Test viewer
+  session expiry separately from developer OAuth refresh. Never replay HAR
+  credentials. Curiosa's scoped cookie jar and token redaction are candidates
+  for Rust acquisition once the required session behavior is known.
