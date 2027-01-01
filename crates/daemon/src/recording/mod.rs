@@ -8,7 +8,9 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-pub use journal::{AudioFragment, Journal, SourceFragment};
+pub use journal::{
+    AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent, SourceFragment, chat_history,
+};
 pub use timeline::{PlayableRange, Position, Timeline};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

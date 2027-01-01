@@ -2,7 +2,8 @@
 
 The daemon monitors public Kick channels while it runs, including when
 no client is open. A live session [saves original media](capture.md) at
-the highest available resolution and frame rate. Enabled subscriptions
+the highest available resolution and frame rate. It also [archives public
+chat](chat.md) independently of media availability. Enabled subscriptions
 resume automatically. Monitor free space while recording.
 
 ## Control the daemon
@@ -31,13 +32,14 @@ Content-Length: 30
 | `PATCH /subscriptions/kick/xqc` | Send `{"enabled":false}` to stop or `{"enabled":true}` to resume. |
 | `DELETE /subscriptions/kick/xqc` | Stops monitoring, removes the subscription and returns 204. Existing recordings remain on disk. |
 | `GET /events` | Opens a server-sent event stream with an immediate snapshot and subsequent changes. |
+| `GET /recordings/kick/{broadcast_id}/chat?start_us=0&end_us=60000000` | Reads the first minute of [chat history](chat.md#read-a-time-range), including moderation events and gaps. |
 
 The channel key is the lowercase slug from a single Kick channel URL.
 The optional `www.` prefix and trailing slash have no effect. A duplicate
 returns 409. Unknown items return 404. Use the item URL from `Location`
 for subsequent requests. A channel change requires a new subscription.
-The API rejects query strings, credentials, unknown fields and bodies
-over 4 KiB.
+Channel URLs cannot contain query strings or credentials. Subscription
+edits reject unknown fields and bodies over 4 KiB.
 
 ## Follow status
 
@@ -56,7 +58,7 @@ data: [{"channel":"xqc","enabled":true,"status":"checking","broadcast_id":null,"
 | Status | Meaning |
 | --- | --- |
 | `disabled` | No polling or active session. |
-| `checking` | The first lookup is in progress. |
+| `checking` | The first lookup or initial media check is in progress. |
 | `offline` | Kick explicitly reported no livestream for the channel. |
 | `live` | The journal is open and the selected media playlist has live segments. |
 | `retrying` | A lookup, storage operation or media check failed. `error` identifies `platform`, `storage` or `media`. |
@@ -64,6 +66,11 @@ data: [{"channel":"xqc","enabled":true,"status":"checking","broadcast_id":null,"
 The optional `capture` object reports verified bytes, fragment counts,
 unresolved time and audio availability. See [capture status](capture.md#capture-status).
 It appears after local recovery, once the session has a media update.
+
+The optional `chat` field reports `connecting`, `live`, `retrying`,
+`unavailable` (missing room) or `storage_error`. A broadcast can have
+`"chat":"live"` while the media status is `retrying`. Chat text and
+moderation details are available only from the history endpoint.
 
 Enabled channels are checked immediately at startup and after enabling.
 Successful channel checks are followed by a 15-second wait. A media

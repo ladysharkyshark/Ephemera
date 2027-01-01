@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md) and recovers interrupted recordings from a [journal](docs/recording.md). The playback API and Wayland player are still planned. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md) and [archives chat and moderation events](docs/chat.md). A [journal](docs/recording.md) keeps interrupted recordings recoverable. The video playback API and Wayland player are still planned. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 
@@ -17,7 +17,7 @@ In server mode the daemon takes one TOML file. Set `archive_dir` to a writable d
 
 The optional `listen` address defaults to `127.0.0.1:8787`. Open [GET /health](http://127.0.0.1:8787/health) to check for HTTP 200 and `{"status":"ok"}`. SIGTERM and Ctrl+C stop the listener and give active requests up to three seconds to finish before closing remaining connections.
 
-Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and read status changes from `GET /events`. Recording continues when the client closes. Run one daemon per archive directory.
+Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and read status changes from `GET /events`. Use the broadcast ID to [query chat by time](docs/chat.md#read-a-time-range). The archive retains deleted text and remains available after a subscription is removed. Recording continues when the client closes. Run one daemon per archive directory.
 
 **Enabled subscriptions now write media automatically, including on restart.** Budget about 3.6 GB per hour per 8 Mbit/s source. Monitor free space and disable subscriptions when finished. [Disk pressure protection](https://github.com/ladysharkyshark/Ephemera/issues/11) is still pending.
 
@@ -25,7 +25,7 @@ Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and re
 
 ## Development
 
-The default shell includes Codex and the media experiments. The smaller CI shell checks the Rust workspace without the desktop stack. All shells supply SQLite, `pkg-config` and FFmpeg.
+The default shell includes Codex and the media experiments. The smaller CI shell checks the Rust workspace without the desktop stack. All shells supply SQLite and `pkg-config`. The `chat` shell omits FFmpeg for chat-only checks.
 
 ```sh
 nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh

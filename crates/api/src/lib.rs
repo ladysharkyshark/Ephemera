@@ -1,5 +1,7 @@
 //! HTTP payloads shared by the daemon and its clients.
 
+pub mod chat;
+
 use serde::{Deserialize, Serialize};
 
 /// Response from GET /health.
@@ -69,4 +71,6 @@ pub struct Subscription {
     pub retry_after_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<chat::ChatStatus>,
 }
