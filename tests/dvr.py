@@ -145,6 +145,11 @@ def available():
     )
 
 
+def start_growth():
+    global growth
+    growth = time.monotonic()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -238,7 +243,6 @@ def wait_for(test, seconds=12):
 
 
 def play(url, completed=False, preview_start=None):
-    global growth
     player = Gst.ElementFactory.make("playbin3")
     player.props.uri = url
     video, audio = [], []
@@ -346,7 +350,7 @@ def play(url, completed=False, preview_start=None):
                 sum(audio) / Gst.SECOND
             )
             return
-        growth = time.monotonic()
+        start_growth()
         player.set_state(Gst.State.PLAYING)
         wait_for(lambda: len(video) >= 5, 5)
         assert video[0] > 0, video
@@ -538,6 +542,14 @@ with tempfile.TemporaryDirectory() as tmp:
         print(platform.server_port, flush=True)
         assert sys.stdin.readline().strip() == "ready"
         try:
-            run()
+            if binary := os.environ.get("EPHEMERA_TEST_DESKTOP"):
+                import desktop
+
+                # Leave a long enough runway to distinguish normal and
+                # accelerated playback before the live edge takes over.
+                initial, backfilling = 12, False
+                desktop.run(binary, base, api, start_growth, fps)
+            else:
+                run()
         finally:
             platform.shutdown()

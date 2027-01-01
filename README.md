@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md) and [archives chat and moderation events](docs/chat.md). You can [rewind over HTTP](docs/playback.md) while capture continues. A [journal](docs/recording.md) keeps interrupted recordings recoverable. The Wayland player is still planned. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md) and [archives chat and moderation events](docs/chat.md). The [Wayland player](docs/desktop.md) lets you rewind while capture continues, catch up at your preferred speed and resume later. A [journal](docs/recording.md) keeps interrupted recordings recoverable. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 
@@ -23,16 +23,26 @@ Create a [subscription](docs/subscriptions.md) with `POST /subscriptions` and re
 
 **The HTTP API has no authentication or transport encryption.** Keep the loopback default when using a local authenticated reverse proxy. For direct VPN access, bind to a specific VPN address and restrict the port to trusted peers with a firewall. Do not expose the listener to the Internet.
 
+## Watch on Wayland
+
+Keep the daemon running. From another terminal in the checkout, launch the desktop client.
+
+```sh
+nix develop --quiet --no-update-lock-file --command cargo run --quiet --locked -p ephemera-desktop
+```
+
+Open **Channels**, enter a Kick channel name or URL and choose **Subscribe**. In **Recordings**, choose **From start**, **Watch live** or **Resume**. The speed control ranges from 1× to 2×. See the [player guide](docs/desktop.md) for keyboard shortcuts, watch history and remote servers.
+
 ## Development
 
-The default shell includes Codex and the media experiments. The CI shell includes FFmpeg, GStreamer and Python GI for headless playback checks. All shells supply SQLite and `pkg-config`. The `chat` shell omits FFmpeg for chat-only checks.
+The default shell includes Codex and the media experiments. Both the default and CI shells include the Wayland player tools, FFmpeg, GStreamer and Python GI. All shells supply SQLite and `pkg-config`. The `chat` shell omits FFmpeg for chat-only checks.
 
 ```sh
 nix develop --quiet --no-update-lock-file .#ci --command bash tests/check.sh
 ```
 
-This checks formatting, builds the locked workspace, runs Clippy and the Rust tests, and exercises real daemon processes with display variables removed. The tests include concurrent recordings, interrupted writes, subscription edits, SSE, shutdown and a remote player seeking through a growing recording. Outside Nix the daemon needs its linked system libraries, `ffprobe` for recording and both `ffmpeg` and `ffprobe` on `PATH` for playback. Python and GStreamer are used by the tests and experiments only.
+This checks formatting, builds the locked workspace, runs Clippy and the Rust tests, and exercises real daemon processes with display variables removed. It also [drives the desktop client](experiments/README.md#wayland-desktop-9) inside a private headless compositor. The daemon needs its linked system libraries, `ffprobe` for recording and both `ffmpeg` and `ffprobe` on `PATH` for playback. The desktop uses GStreamer. Only tests and experiments use Python.
 
 - `ephemerad` owns configuration, storage, the HTTP listener, platform discovery, capture and source playback.
 - `ephemera-api` defines wire types for the daemon and clients.
-- `ephemera-desktop` reserves the client workspace member for the player.
+- `ephemera-desktop` browses recordings, manages subscriptions and plays [DASH sessions over HTTP](docs/playback.md) with Iced and Curiosa's video renderer.

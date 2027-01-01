@@ -1,6 +1,6 @@
 # Ephemera · design and validation plan
 
-**First usable release** — Subscribe to a Kick channel, start recording automatically, open the broadcast hours later on a Wayland desktop, rewind to the earliest captured point and watch at 1.5× with synchronized chat. Return to 1× near the live edge and remember the chosen catch-up rate. Keep source fragments playable after a restart. Ship source playback before progressive encoding. Make its temporary storage cost visible.
+**First usable release** — Subscribe to a Kick channel, start recording automatically, open the broadcast hours later on a Wayland desktop, rewind to the earliest captured point and watch with synchronized chat. Let the viewer choose a pitch-preserving catch-up rate anywhere from 1× to 2×, including 1.5×. Return to 1× near the live edge and remember the chosen rate for rewinding. Keep source fragments playable after a restart. Ship source playback before progressive encoding. Make its temporary storage cost visible.
 
 See [the experiment guide](experiments/README.md) for the pinned Nix shell, commands and measured results.
 
