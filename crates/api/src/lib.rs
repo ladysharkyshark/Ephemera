@@ -1,6 +1,7 @@
 //! HTTP payloads shared by the daemon and its clients.
 
 pub mod chat;
+pub mod playback;
 
 use serde::{Deserialize, Serialize};
 

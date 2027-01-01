@@ -1,23 +1,12 @@
-use std::ops::Range;
-
 use serde::{Deserialize, Serialize};
 
-use super::{BroadcastId, Interval, Recording, Recovery, Result};
+use super::{BroadcastId, Interval, PlayableRange, Recording, Recovery, Result};
 
 /// Save this in personal state. A playback offset only belongs to one revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub broadcast: BroadcastId,
     pub offset_us: i64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PlayableRange {
-    pub broadcast_us: Range<i64>,
-    pub playback_us: Range<i64>,
-    /// Duration of permanent losses removed since the preceding range.
-    /// A timestamp reset on its own skips no time.
-    pub skipped_before_us: i64,
 }
 
 /// One consistent view for media, seeking and chat. Both clocks use

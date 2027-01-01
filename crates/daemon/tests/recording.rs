@@ -6,7 +6,8 @@ use std::thread;
 
 use ephemerad::recording::{
     AudioTrack, BroadcastId, Fragment, FragmentId, Interval, Journal, PlayableRange, Position,
-    Quality, Recording, Recovery, Result, Source, SourceFragment, Video,
+    Quality, Recording, Recovery, Result, Source, SourceFragment, Video, recording_summary,
+    source_snapshot,
 };
 use tempfile::tempdir;
 
@@ -52,6 +53,7 @@ fn segment(start: i64, sequence: u64) -> Interval {
                 sample_rate: 48_000,
             }],
             quality: Quality::Source,
+            needs_preroll: false,
             first_pts: start * 90_000,
             first_dts: Some(start * 90_000 - 3000),
             ticks_per_second: 90_000,
@@ -105,6 +107,9 @@ fn terminated_source_writer_recovers_only_complete_bytes() -> Result<()> {
         let part = final_path.with_extension("part");
         assert!(!final_path.exists());
         assert_eq!(part.metadata()?.len(), 256 * 1024);
+        let playable = source_snapshot(dir.path(), &recording().broadcast, None)?.unwrap();
+        assert_eq!(playable.timeline.ranges().len(), 2);
+        assert!(!playable.video.contains_key(&(2 * SECOND)));
         let mut journal = Journal::open(dir.path(), &recording().broadcast)?;
         assert!(journal.timeline().is_err());
         assert!(journal.capture_status().is_err());
@@ -148,6 +153,9 @@ fn terminated_source_writer_recovers_only_complete_bytes() -> Result<()> {
         }
         assert_eq!(journal.timeline()?.ranges()[0].broadcast_us, 0..6 * SECOND);
         assert_eq!(journal.capture_status()?.video_gap_us, 0);
+        let playable = source_snapshot(dir.path(), &recording().broadcast, None)?.unwrap();
+        assert_eq!(playable.timeline.ranges(), journal.timeline()?.ranges());
+        assert_eq!(playable.video[&(2 * SECOND)].read(dir.path())?, bytes);
         assert_eq!(fs::read(final_path)?, bytes);
     }
     Ok(())
@@ -301,7 +309,7 @@ fn version_one_upgrades_only_after_matching_the_broadcast() -> Result<()> {
     assert_eq!(journal.capture_status()?.stored_bytes, 0);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        3
+        4
     );
     Ok(())
 }
@@ -619,9 +627,57 @@ fn missing_and_incompatible_journals_are_never_silently_initialized() -> Result<
     let db = rusqlite::Connection::open(path)?;
     db.execute_batch("CREATE TABLE other (id INTEGER PRIMARY KEY)")?;
     assert!(Journal::create(dir.path(), recording()).is_err());
-    db.pragma_update(None, "user_version", 4)?;
+    db.pragma_update(None, "user_version", 5)?;
     assert!(Journal::open(dir.path(), &recording().broadcast).is_err());
     assert!(Journal::create(dir.path(), recording()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        5
+    );
+    Ok(())
+}
+
+#[test]
+fn playback_of_an_old_recording_is_read_only_until_writer_reconnects() -> Result<()> {
+    let dir = tempdir()?;
+    let identity = recording().broadcast;
+    let path = dir.path().join("journal.sqlite3");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(include_str!("../src/recording/schema.sql"))?;
+    db.execute_batch(include_str!("../src/recording/sources.sql"))?;
+    db.execute_batch(include_str!("../src/recording/chat.sql"))?;
+    db.execute(
+        "INSERT INTO recording(singleton,platform,broadcast_id,platform_start_utc_us,capture_start_utc_us,revision)
+         VALUES(1,'kick','broadcast-1',100,200,7)",
+        [],
+    )?;
+    let metadata = serde_json::to_string(&segment(0, 0).fragment.unwrap())?;
+    assert!(!metadata.contains("needs_preroll"));
+    db.execute(
+        "INSERT INTO intervals VALUES(0,2000000,'verified',?1)",
+        [metadata],
+    )?;
+    db.execute(
+        "INSERT INTO source_windows(track,role,unavailable) VALUES('video','main',0)",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO source_files VALUES('video',0,2000000,4,zeroblob(32),NULL,1)",
+        [],
+    )?;
+    let original = fs::read(&path)?;
+    let summary = recording_summary(dir.path(), &identity)?;
+    assert_eq!(summary.channel, None);
+    assert_eq!(summary.earliest_video_utc_us, Some(100));
+    let snapshot = source_snapshot(dir.path(), &identity, None)?.unwrap();
+    assert_eq!(snapshot.summary, summary);
+    assert_eq!(snapshot.timeline.ranges()[0].broadcast_us, 0..2 * SECOND);
+    assert_eq!(fs::read(&path)?, original);
+    let writer = Journal::open(dir.path(), &identity)?;
+    writer.observe_channel("example")?;
+    let current = recording_summary(dir.path(), &identity)?;
+    assert_eq!(current.channel.as_deref(), Some("example"));
+    assert_eq!(current.revision, summary.revision);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
         4

@@ -1,0 +1,359 @@
+//! Replace only Kick discovery with a loopback address. The subscription,
+//! capture worker, journal, HTTP server, FFmpeg and client all run for real.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use axum::{
+    body::to_bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use ephemera_api::{
+    Subscription, SubscriptionError, SubscriptionStatus, playback::PlaybackSession,
+};
+use ephemerad::recording::{
+    AudioTrack, BroadcastId, Fragment, FragmentId, Interval, Journal, Quality, Recording, Recovery,
+    Source, SourceFragment, Video, source_snapshot,
+};
+use reqwest::Client;
+use serde_json::json;
+use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::{oneshot, watch};
+use tokio::time::timeout;
+
+use crate::{
+    kick::{self, Broadcast, capture::Selection},
+    subscriptions,
+};
+
+use super::{Playback, Seek, dash::Presentation};
+
+#[derive(Clone)]
+struct Feed {
+    port: watch::Receiver<u16>,
+    client: Client,
+}
+
+impl subscriptions::Feed for Feed {
+    async fn discover(&self, channel: &str) -> Result<Option<Broadcast>, SubscriptionError> {
+        let base = format!("http://127.0.0.1:{}", *self.port.borrow());
+        let response = self
+            .client
+            .get(format!("{base}/status"))
+            .send()
+            .await
+            .map_err(|_| SubscriptionError::Platform)?;
+        if response.status() == 204 {
+            return Ok(None);
+        }
+        let info = json!({
+            "slug":channel, "id":42,
+            "livestream":{"is_live":true, "vod_id":"fixture", "start_time":"2027-01-01 00:00:00"},
+            "playback_url":format!("{base}/master.m3u8?private")
+        });
+        kick::broadcast(&info, channel).map_err(|_| SubscriptionError::Platform)
+    }
+
+    async fn check_media(&self, live: &Broadcast) -> Result<Option<Selection>, SubscriptionError> {
+        live.check_media(&self.client)
+            .await
+            .map(Some)
+            .map_err(|_| SubscriptionError::Media)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn growing_source_dvr() {
+    let dir = tempdir().unwrap();
+    let (sender, port) = watch::channel(0);
+    let (stop, stopped) = oneshot::channel();
+    let feed = Feed {
+        port,
+        client: Client::builder().no_proxy().build().unwrap(),
+    };
+    let (app, manage) = subscriptions::open(dir.path().to_owned(), feed, stopped).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let manager = tokio::spawn(manage);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut player = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/dvr.py"))
+        .arg(format!("http://{address}"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let result = timeout(Duration::from_secs(90), async {
+        let mut out = BufReader::new(player.stdout.take().unwrap());
+        let mut line = String::new();
+        if out.read_line(&mut line).await.unwrap() > 0 {
+            sender.send_replace(line.trim().parse().unwrap());
+            player
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"ready\n")
+                .await
+                .unwrap();
+        }
+        player.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("DVR test timed out");
+    stop.send(()).unwrap();
+    manager.await.unwrap();
+    server.abort();
+    let report = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{report}");
+    let recording = dir.path().join("kick/fixture");
+    let source = recording.join("source");
+    assert_eq!(std::fs::read_dir(&source).unwrap().count(), 14 + 28);
+    for file in std::fs::read_dir(&source).unwrap() {
+        assert_eq!(file.unwrap().path().extension().unwrap(), "ts");
+    }
+    for file in std::fs::read_dir(&recording).unwrap() {
+        assert!(matches!(
+            file.unwrap().file_name().to_str(),
+            Some("journal.sqlite3" | "source")
+        ));
+    }
+    eprintln!("{report}");
+}
+
+const SECOND: i64 = 1_000_000;
+
+fn journal(root: &std::path::Path) -> Journal {
+    let mut journal = Journal::create(
+        &root.join("kick/test"),
+        Recording {
+            broadcast: BroadcastId {
+                platform: "kick".into(),
+                id: "test".into(),
+            },
+            platform_start_utc_us: 0,
+            capture_start_utc_us: 80 * SECOND,
+        },
+    )
+    .unwrap();
+    journal.observe_channel("example").unwrap();
+    journal
+        .observe_window("video", None, "main", Some(0..100 * SECOND))
+        .unwrap();
+    journal
+}
+
+fn fragment(sequence: u64) -> Fragment {
+    let source = Source::Live("test".into());
+    Fragment {
+        id: FragmentId {
+            source: source.clone(),
+            rendition: "original".into(),
+            discontinuity: 0,
+            sequence,
+        },
+        video: Video {
+            codec: "h264".into(),
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+        },
+        audio: vec![AudioTrack {
+            source,
+            id: "main".into(),
+            language: Some("en-US".into()),
+            role: "main".into(),
+            codec: "aac".into(),
+            channels: 2,
+            sample_rate: 48000,
+        }],
+        first_pts: 6000,
+        first_dts: Some(3000),
+        ticks_per_second: 90000,
+        quality: Quality::Source,
+        needs_preroll: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sessions_pin_numbering_across_backfill_boundary_correction_and_gaps() {
+    let dir = tempdir().unwrap();
+    let directory = dir.path().join("kick/test");
+    let mut journal = journal(dir.path());
+    let (updates, current) = watch::channel(subscriptions::Snapshot::new());
+    let api = Playback::new(dir.path().to_owned(), current);
+    let create = || {
+        super::open(
+            State(api.clone()),
+            Path("test".into()),
+            Query(Seek { revision: None }),
+        )
+    };
+    assert_eq!(create().await.unwrap_err(), StatusCode::CONFLICT);
+    journal
+        .save_source(
+            80 * SECOND..82 * SECOND + 333,
+            SourceFragment::Video(fragment(40)),
+            b"first",
+        )
+        .unwrap();
+    updates.send_modify(|s| {
+        s.insert(
+            "example".into(),
+            Subscription {
+                channel: "example".into(),
+                enabled: true,
+                status: SubscriptionStatus::Checking,
+                broadcast_id: Some("test".into()),
+                error: None,
+                retry_after_seconds: None,
+                capture: None,
+                chat: None,
+            },
+        );
+    });
+    assert_eq!(create().await.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+    updates.send_modify(|s| s.get_mut("example").unwrap().capture = Some(Default::default()));
+    let response = create().await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let data = to_bytes(response.into_body(), 8192).await.unwrap();
+    let session: PlaybackSession = serde_json::from_slice(&data).unwrap();
+    let pinned = api.lease(&session.id).unwrap();
+    let cursor = pinned.refresh(&api).unwrap().cursor();
+    assert!(
+        source_snapshot(&directory, &pinned.broadcast, cursor)
+            .unwrap()
+            .is_none()
+    );
+
+    for start in [12, 78, 82, 88, 90] {
+        let mut media = fragment(start as u64 / 2);
+        media.id.discontinuity = u64::from(start == 90);
+        journal
+            .save_source(
+                start * SECOND..(start + 2) * SECOND,
+                SourceFragment::Video(media),
+                b"other",
+            )
+            .unwrap();
+    }
+    journal
+        .insert(&Interval {
+            broadcast_us: 84 * SECOND..86 * SECOND,
+            fragment: None,
+            recovery: Recovery::Irrecoverable,
+        })
+        .unwrap();
+    // The tail query leaves the distant backfill to a fresh session.
+    let tail = source_snapshot(&directory, &pinned.broadcast, cursor)
+        .unwrap()
+        .unwrap();
+    assert!(!tail.video.contains_key(&(12 * SECOND)));
+    updates.send_modify(|s| s.clear());
+    {
+        let view = pinned.refresh(&api).unwrap();
+        let detail = view.detail();
+        assert!(!detail.recording.growing);
+        assert_eq!(detail.ranges.len(), 3);
+        assert_eq!(detail.ranges[0].broadcast_us, 80 * SECOND..84 * SECOND);
+        assert_eq!(detail.ranges[0].playback_us, 0..4 * SECOND);
+        assert_eq!(detail.ranges[1].skipped_before_us, 2 * SECOND);
+        assert_eq!(detail.ranges[1].playback_us, 6 * SECOND..8 * SECOND);
+        assert_eq!(detail.ranges[2].playback_us, 8 * SECOND..10 * SECOND);
+        assert_eq!(detail.audio[0].broadcast_us[0], 80 * SECOND..84 * SECOND);
+        assert_eq!(
+            view.segment(0, 0, 1)
+                .unwrap()
+                .segment
+                .file
+                .read(&directory)
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            view.segment(0, 0, 2).unwrap().segment.file.span.start,
+            82 * SECOND
+        );
+        assert!(view.segment(0, 0, 3).is_none());
+        let windows = view.session(session.id.clone()).unwrap().windows;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[1].playback_us, 6 * SECOND..10 * SECOND);
+        let manifest = view.manifest(1).unwrap();
+        assert!(manifest.contains(r#"mediaPresentationDuration="PT4.000000S""#));
+        assert_eq!(manifest.matches("<Period ").count(), 2);
+    }
+    let fresh = super::detail(State(api.clone()), Path("test".into()))
+        .await
+        .unwrap();
+    assert_eq!(fresh.ranges, journal.timeline().unwrap().ranges());
+    assert_eq!(fresh.ranges[0].broadcast_us.start, 12 * SECOND);
+
+    // A request after a same-length replacement must never return new bytes
+    // or start FFmpeg with a file that no longer matches its original digest.
+    std::fs::write(directory.join("source/video-80000000.ts"), b"other").unwrap();
+    let result = super::media(
+        State(api.clone()),
+        Path((session.id.clone(), 0, 0, "1.m4s".into())),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), StatusCode::GONE);
+    tokio::time::advance(super::IDLE - Duration::from_secs(1)).await;
+    assert!(api.lease(&session.id).is_ok());
+    tokio::time::advance(super::IDLE).await;
+    assert!(matches!(api.lease(&session.id), Err(StatusCode::GONE)));
+    api.expire();
+    assert!(api.sessions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_advertise_available_audio_and_independent_video() {
+    let dir = tempdir().unwrap();
+    let mut journal = journal(dir.path());
+    for sequence in 0..5 {
+        let mut media = fragment(sequence);
+        match sequence {
+            1 => media.audio.clear(),
+            2 => media.needs_preroll = true,
+            3 => media.video.codec = "unsupported".into(),
+            4 => media.audio[0].codec = "unsupported".into(),
+            _ => {}
+        }
+        let start = sequence as i64 * 2 * SECOND;
+        journal
+            .save_source(
+                start..start + 2 * SECOND,
+                SourceFragment::Video(media),
+                b"source",
+            )
+            .unwrap();
+    }
+    let snapshot = source_snapshot(
+        &dir.path().join("kick/test"),
+        &journal.recording().broadcast,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let view = Presentation::new(snapshot);
+    let detail = view.detail();
+    assert_eq!(detail.ranges.len(), 2);
+    assert_eq!(detail.ranges[0].broadcast_us, 0..4 * SECOND);
+    assert_eq!(detail.ranges[1].playback_us, 8 * SECOND..10 * SECOND);
+    assert_eq!(detail.audio[0].broadcast_us[0], 0..2 * SECOND);
+    assert!(detail.audio[0].playable && !detail.audio[1].playable);
+    let manifest = view.manifest(0).unwrap() + &view.manifest(1).unwrap();
+    assert_eq!(manifest.matches("<S ").count(), 1);
+    assert_eq!(manifest.matches(r#"contentType="audio""#).count(), 1);
+    assert!(view.segment(0, 1, 2).is_none());
+    assert!(view.segment(1, 1, 1).is_none());
+}

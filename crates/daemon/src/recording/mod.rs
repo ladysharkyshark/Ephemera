@@ -8,12 +8,17 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+pub use ephemera_api::playback::{PlayableRange, Source, Video};
 pub use journal::{
-    AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent, SourceFragment, chat_history,
+    AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent, SourceFile, SourceFragment,
+    SourceSnapshot, chat_history, recording_summary, source_snapshot,
 };
-pub use timeline::{PlayableRange, Position, Timeline};
+pub use timeline::{Position, Timeline};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Capture and on-demand playback share one bound per source fragment.
+pub const SEGMENT_LIMIT: usize = 16 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BroadcastId {
@@ -30,13 +35,6 @@ pub struct Recording {
     pub capture_start_utc_us: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Source {
-    Live(String),
-    Vod(String),
-}
-
 /// A source-local sequence may repeat after a discontinuity or in another
 /// rendition. Use stable platform identifiers, never signed request URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,15 +43,6 @@ pub struct FragmentId {
     pub rendition: String,
     pub discontinuity: u64,
     pub sequence: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Video {
-    pub codec: String,
-    pub width: u32,
-    pub height: u32,
-    pub fps_num: u32,
-    pub fps_den: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +69,10 @@ pub struct Fragment {
     pub video: Video,
     pub audio: Vec<AudioTrack>,
     pub quality: Quality,
+    /// Keep dependent fragments in the archive but never advertise one as
+    /// an independently seekable segment. Old journals lack this hint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_preroll: bool,
     /// Original presentation and decode timestamps in source ticks.
     pub first_pts: i64,
     pub first_dts: Option<i64>,

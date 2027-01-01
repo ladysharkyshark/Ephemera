@@ -28,9 +28,11 @@ use ephemerad::recording::{BroadcastId, chat_history};
 use futures_util::stream;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::kick;
+use crate::{kick, playback::Playback, storage};
 
-type Snapshot = BTreeMap<String, Subscription>;
+pub(crate) type Snapshot = BTreeMap<String, Subscription>;
+#[cfg(test)]
+pub(crate) use monitor::Feed;
 
 #[derive(Clone)]
 struct Api {
@@ -115,21 +117,11 @@ async fn history(
     query: Result<Query<ChatQuery>, QueryRejection>,
 ) -> Result<Json<ChatPage>, StatusCode> {
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !kick::valid_broadcast_id(&id) || !query.valid() {
+    if !query.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
     tokio::task::spawn_blocking(move || {
-        let platform = api.directory.join("kick");
-        let directory = platform.join(&id);
-        if !platform.symlink_metadata().is_ok_and(|m| m.is_dir())
-            || !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
-            || !directory
-                .join("journal.sqlite3")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
-        {
-            return Err(StatusCode::NOT_FOUND);
-        }
+        let directory = storage::recording(&api.directory, &id)?;
         let expected = BroadcastId {
             platform: "kick".into(),
             id,
@@ -189,6 +181,7 @@ pub(super) fn open(
         .collect();
     let (updates, current) = watch::channel(snapshot);
     let (commands, mut requests) = mpsc::channel::<Command>(32);
+    let playback = Playback::new(directory.clone(), current.clone());
     let app = Router::new()
         .route("/subscriptions", get(list).post(create))
         .route(
@@ -202,9 +195,11 @@ pub(super) fn open(
             commands,
             current,
             directory: directory.clone(),
-        });
+        })
+        .merge(playback.clone().router());
 
     let manage = async move {
+        let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
         let start = |channel: &str| {
             monitor::start(
                 channel.to_owned(),
@@ -223,6 +218,10 @@ pub(super) fn open(
             let command = tokio::select! {
                 biased;
                 _ = &mut stop => break,
+                _ = reap.tick() => {
+                    playback.expire();
+                    continue;
+                }
                 command = requests.recv() => command,
             };
             let Some(Command {

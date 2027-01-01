@@ -240,7 +240,7 @@ fn old_recordings_are_read_only_until_reopened_for_capture() -> Result<()> {
     assert_eq!(unavailable.gaps, old.gaps);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        3
+        4
     );
     let _writer = ChatWriter::open(dir.path(), &id)?;
     id.id = "different".into();

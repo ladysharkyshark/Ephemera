@@ -1,7 +1,7 @@
 # Recording Kick source fragments
 
 [Enable a subscription](subscriptions.md) to record public broadcasts.
-The daemon needs `ffprobe` on `PATH`. The Nix shells provide it. No
+The daemon needs `ffprobe` on `PATH`. The default, CI and Kick shells provide it. No
 browser, login or connected player is required.
 
 **Watch the archive volume.** An 8 Mbit/s stream adds about 3.6 GB per
@@ -65,6 +65,8 @@ up to 16 MiB from the supported Kick CDN. It rejects partial HTTP bodies,
 broken TS framing and inconsistent media duration. It pipes the bytes
 to ffprobe to inspect packets, timestamps, dimensions and audio streams.
 The stored transport stream is byte-for-byte the HTTP body.
+The journal records whether the first video packet needs earlier samples.
+[Source playback](playback.md) starts only from independent fragments.
 
 1. Commit a write intent with the expected length and SHA-256 digest to
    the [journal](recording.md). Keep request URLs and credentials out of it.

@@ -1,4 +1,5 @@
 mod chat;
+mod playback;
 mod sources;
 
 use std::{
@@ -12,9 +13,10 @@ use super::{
     AudioTrack, BroadcastId, FragmentId, Interval, Recording, Recovery, Result, Source, Timeline,
 };
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
+pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
 pub use sources::{AudioFragment, SourceFragment};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// One SQLite database in each recording directory. No media request URLs,
 /// credentials or personal playback state belong here.
@@ -35,6 +37,22 @@ fn connect(directory: &Path, create: bool) -> Result<Connection> {
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(db)
+}
+
+/// HTTP readers must never initialize, upgrade or recover a recording.
+fn reader(directory: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        directory.join("journal.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
+fn journal_version(db: &Connection) -> Result<i64> {
+    let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if !(1..=VERSION).contains(&version) {
+        return Err("unsupported recording journal version".into());
+    }
+    Ok(version)
 }
 
 impl Journal {
@@ -66,6 +84,7 @@ impl Journal {
         tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute_batch(include_str!("sources.sql"))?;
         tx.execute_batch(include_str!("chat.sql"))?;
+        tx.execute_batch(include_str!("playback.sql"))?;
         tx.execute(
             "INSERT INTO recording (singleton, platform, broadcast_id, platform_start_utc_us,
                                     capture_start_utc_us) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -83,17 +102,17 @@ impl Journal {
     /// Reconnecting must preserve both the original start and first capture.
     pub fn open(directory: &Path, expected: &BroadcastId) -> Result<Self> {
         let mut db = connect(directory, false)?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !(1..=VERSION).contains(&version) {
-            return Err("unsupported recording journal version".into());
-        }
+        let version = journal_version(&db)?;
         let recording = Self::read_recording(&db, expected)?;
         if version < VERSION {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version == 1 {
                 tx.execute_batch(include_str!("sources.sql"))?;
             }
-            tx.execute_batch(include_str!("chat.sql"))?;
+            if version < 3 {
+                tx.execute_batch(include_str!("chat.sql"))?;
+            }
+            tx.execute_batch(include_str!("playback.sql"))?;
             tx.commit()?;
         }
         Self::load(db, recording, directory)
@@ -230,12 +249,28 @@ impl Journal {
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
         )?;
+        let intervals = Self::read_intervals(&tx, &self.recording, 0)?;
+        tx.commit()?;
+        Timeline::new(
+            self.recording.clone(),
+            revision.try_into()?,
+            earliest_chat,
+            intervals,
+        )
+    }
+
+    fn read_intervals(
+        tx: &Connection,
+        recording: &Recording,
+        from_us: i64,
+    ) -> Result<Vec<Interval>> {
         let mut intervals = Vec::new();
         {
             let mut statement = tx.prepare(
-                "SELECT start_us, end_us, recovery, fragment FROM intervals ORDER BY start_us",
+                "SELECT start_us, end_us, recovery, fragment FROM intervals
+                 WHERE start_us >= ?1 ORDER BY start_us",
             )?;
-            let mut rows = statement.query([])?;
+            let mut rows = statement.query([from_us])?;
             while let Some(row) = rows.next()? {
                 let recovery = match row.get_ref(2)?.as_str()? {
                     "pending" => Recovery::Pending,
@@ -254,17 +289,11 @@ impl Journal {
                         .map(serde_json::from_str)
                         .transpose()?,
                 };
-                validate_interval(&self.recording, &interval)?;
+                validate_interval(recording, &interval)?;
                 intervals.push(interval);
             }
         }
-        tx.commit()?;
-        Timeline::new(
-            self.recording.clone(),
-            revision.try_into()?,
-            earliest_chat,
-            intervals,
-        )
+        Ok(intervals)
     }
 }
 

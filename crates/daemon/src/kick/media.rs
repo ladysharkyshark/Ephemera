@@ -1,23 +1,18 @@
 //! Bounded, cookie-free reads of the media delegated by Kick.
 
 use std::fmt::Write;
-use std::process::Stdio;
-use std::time::Duration;
 
+use ephemerad::recording::SEGMENT_LIMIT;
 use m3u8_rs::{
     AlternativeMediaType, MasterPlaylist, MediaPlaylist, MediaSegment, Playlist, Resolution,
     VariantStream,
 };
 use reqwest::{Client, Url};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::time::timeout;
 
 use super::{Result, capture::Audio, read};
 
 const PLAYLIST_LIMIT: usize = 2 << 20;
-const SEGMENT_LIMIT: usize = 16 << 20;
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -172,7 +167,7 @@ pub(super) async fn sample(
 ) -> Result<(u32, String)> {
     let url = resolve(&source.playlist, &segment.uri)?;
     let data = segment_bytes(client, url).await?;
-    let output = probe(&data, true).await?;
+    let output = crate::transport::probe(&data, true).await?;
     inspect(&output, source, segment.duration, hd)
 }
 
@@ -184,49 +179,6 @@ pub(super) async fn segment_bytes(client: &Client, url: Url) -> Result<Vec<u8>> 
         return Err("incomplete or invalid MPEG-TS segment".into());
     }
     Ok(data)
-}
-
-pub(super) async fn probe(data: &[u8], decode: bool) -> Result<Vec<u8>> {
-    let mut command = Command::new("ffprobe");
-    command.args(["-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts"]);
-    if decode {
-        command.args(["-count_frames", "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,nb_read_frames,sample_rate,channels"]);
-    } else {
-        // Demux packets for timing and completeness without decoding every
-        // frame of every channel. The standalone verification probe decodes.
-        command.args(["-show_entries",
-            "packet=stream_index,pts,dts,duration,flags:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,time_base,sample_rate,channels:stream_tags=language"]);
-    }
-    let mut probe = command
-        .args(["-of", "json", "pipe:0"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "could not start ffprobe")?;
-    let mut input = probe.stdin.take().unwrap();
-    let mut stdout = probe.stdout.take().unwrap().take(2 << 20);
-    let mut stderr = probe.stderr.take().unwrap().take(4096);
-    let mut output = Vec::new();
-    let mut errors = Vec::new();
-    let status = timeout(Duration::from_secs(15), async {
-        let write = async move { input.write_all(data).await };
-        let (_, _, _, status) = tokio::try_join!(
-            write,
-            stdout.read_to_end(&mut output),
-            stderr.read_to_end(&mut errors),
-            probe.wait()
-        )?;
-        Ok::<_, std::io::Error>(status)
-    })
-    .await
-    .map_err(|_| "ffprobe timed out")??;
-    if !status.success() || !errors.is_empty() {
-        return Err("ffprobe rejected segment".into());
-    }
-    Ok(output)
 }
 
 fn inspect(bytes: &[u8], source: &Source, duration: f32, hd: bool) -> Result<(u32, String)> {
