@@ -155,3 +155,31 @@ and becomes available again after clearing site cookies. This suggests browser
 state affects the offer. It does not identify where quality limits are enforced.
 Compare uninterrupted signed-out playback with and without accepting the offer,
 keeping the live player in view and recording the selection time.
+
+### Uninterrupted guest playback with HD trial
+
+Run `nix develop --quiet --no-update-lock-file --command python3 experiments/kick.py --frames logs/*uninterrupted*.har`
+to decode the saved HTTP 200 transport stream responses locally. Live CDN
+responses used application/octet-stream. The media request URLs did not
+always match playlist entries exactly, so use decoded heights for this test.
+HTTP 206 responses are excluded from the frame count analysis.
+
+The 129-second capture started December 31, 2026 at 20:42:24 UTC−05:00
+with browser caching disabled. One playback POST and one live master
+succeeded. No VOD master appeared. The live master advertised five variants.
+Request start times from the HAR and decoded heights were as follows.
+
+| Seconds from capture start | Video height |
+|---|---:|
+| 8.02 | 360 |
+| 9.47–10.92 | 720 |
+| 11.60–70.71 | 1080 |
+| 71.65–90.88 | 720 |
+| 93.06–129.00 | 480 |
+
+The first 720p request after the trial began 60.05 seconds after the first
+1080p segment request. No CDN HTTP error or replacement master preceded the
+switch. This is consistent with a player timer. The trace cannot establish
+whether the server would authorize a later 1080p request. The popup click
+and screen presentation times are unknown. The later 480p switch has no
+confirmed cause. Disabling browser caching still allows player buffering.

@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 
-def inspect_capture(path):
+def inspect_capture(path, frames):
     broadcasts = set()
     playback = {}
     segments = {}
@@ -28,20 +28,27 @@ def inspect_capture(path):
         if entry.get("startedDateTime"):
             instant = datetime.datetime.fromisoformat(entry["startedDateTime"])
             start = start or instant
-            elapsed = round((instant - start).total_seconds(), 1)
+            elapsed = round((instant - start).total_seconds(), 2)
         url = urlsplit(request["url"])
         response = entry["response"]
         content = response["content"]
         body = content.get("text", "")
-        if content.get("mimeType") == "video/mp2t":
+        # Live segments may be generic binary responses with CDN-specific URLs.
+        live_binary = content.get("mimeType") == "application/octet-stream" and (
+            url.hostname or ""
+        ).endswith(".live-video.net")
+        if live_binary or content.get("mimeType") == "video/mp2t":
             variant = segments.get(request["url"])
             print("TS", elapsed, variant, int(response["status"]))
             if (
-                variant
-                and variant not in sampled
+                (frames or (variant and variant not in sampled))
+                and response["status"] == 200
                 and content.get("encoding") == "base64"
                 and body
             ):
+                fields = "stream=codec_name,width,height,channels,sample_rate"
+                if frames:
+                    fields += ":frame=height"
                 probe = subprocess.run(
                     [
                         "ffprobe",
@@ -52,7 +59,7 @@ def inspect_capture(path):
                         "-f",
                         "mpegts",
                         "-show_entries",
-                        "stream=codec_name,width,height,channels,sample_rate",
+                        fields,
                         "-of",
                         "json",
                         "pipe:0",
@@ -63,7 +70,15 @@ def inspect_capture(path):
                     timeout=10,
                 )
                 if probe.returncode == 0:
-                    streams = json.loads(probe.stdout).get("streams", [])
+                    result = json.loads(probe.stdout)
+                    if frames:
+                        heights = {
+                            f["height"]
+                            for f in result.get("frames", [])
+                            if "height" in f
+                        }
+                        print("decoded heights", elapsed, sorted(heights))
+                    streams = result.get("streams", [])
                     if streams:
                         print("streams", streams)
                         sampled.add(variant)
@@ -202,6 +217,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="*", type=Path)
     parser.add_argument("--public", metavar="CHANNEL")
+    parser.add_argument(
+        "--frames",
+        action="store_true",
+        help="decode captured HTTP 200 TS bodies and report video heights",
+    )
     args = parser.parse_args()
     print(
         datetime.datetime.now(datetime.UTC).isoformat(),
@@ -211,8 +231,15 @@ if __name__ == "__main__":
     for number, capture in enumerate(args.captures, 1):
         print("capture", number)
         try:
-            inspect_capture(capture)
-        except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+            inspect_capture(capture, args.frames)
+        except (
+            OSError,
+            ValueError,
+            LookupError,
+            TypeError,
+            AttributeError,
+            subprocess.TimeoutExpired,
+        ) as error:
             raise SystemExit(
                 f"Cannot inspect capture ({type(error).__name__})"
             ) from None
