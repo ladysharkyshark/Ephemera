@@ -1,0 +1,114 @@
+mod storage;
+
+use std::env;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use axum::{Json, Router, routing::get};
+use ephemera_api::Health;
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    #[serde(default = "default_listen")]
+    listen: SocketAddr,
+    archive_dir: PathBuf,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8787))
+}
+
+impl Config {
+    fn load(path: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut config: Self =
+            toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if config.archive_dir.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive_dir cannot be empty",
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            config.archive_dir = parent.join(config.archive_dir);
+        }
+        Ok(config)
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [path] = args.as_slice() else {
+        eprintln!("Usage: ephemerad <config.toml>");
+        return ExitCode::FAILURE;
+    };
+    match run(Path::new(path)).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ephemerad: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(path).map_err(|e| format!("config {}: {e}", path.display()))?;
+    storage::prepare(&config.archive_dir)
+        .map_err(|e| format!("archive_dir {}: {e}", config.archive_dir.display()))?;
+
+    let address = config.listen;
+    if !address.ip().is_loopback() {
+        eprintln!(
+            "Warning: unauthenticated HTTP on {address}. Restrict access to trusted clients."
+        );
+    }
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|e| format!("bind {address}: {e}"))?;
+    let app = Router::new().route(
+        "/health",
+        get(async || {
+            Json(Health {
+                status: "ok".into(),
+            })
+        }),
+    );
+    println!("Listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = terminate.recv() => {},
+                _ = interrupt.recv() => {},
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_config_listens_only_on_loopback() {
+        let config: Config = toml::from_str(r#"archive_dir = "recordings""#).unwrap();
+        assert_eq!(config.listen.to_string(), "127.0.0.1:8787");
+    }
+
+    #[test]
+    fn example_keeps_the_safe_default() {
+        let config: Config =
+            toml::from_str(include_str!("../../../ephemera.example.toml")).unwrap();
+        assert_eq!(config.listen, default_listen());
+        assert_eq!(config.archive_dir, Path::new("recordings"));
+    }
+}

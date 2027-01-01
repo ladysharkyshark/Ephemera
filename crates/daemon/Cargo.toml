@@ -1,0 +1,13 @@
+[package]
+name = "ephemerad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+ephemera-api = { path = "../api" }
+serde.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

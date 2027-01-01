@@ -1,0 +1,73 @@
+"""Exercise the built service on a real loopback socket with no graphical session."""
+
+import http.client
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+binary = Path(sys.argv[1]).resolve(strict=True)
+env = os.environ.copy()
+for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+    env.pop(key, None)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    config = root / "config" / "ephemera.toml"
+    config.parent.mkdir()
+    archive = config.parent / "recordings"
+    port = 0
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        # Let the OS choose a port, then restart on that same address.
+        config.write_text(f'listen = "127.0.0.1:{port}"\narchive_dir = "recordings"\n')
+        with subprocess.Popen(
+            [binary, config], cwd=root, env=env, stdout=subprocess.PIPE, text=True
+        ) as service:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(service.stdout, selectors.EVENT_READ)
+                    if not selector.select(timeout=10):
+                        raise TimeoutError("daemon did not report its listening address")
+                line = service.stdout.readline().strip()
+                assert line.startswith("Listening on http://127.0.0.1:"), line
+                bound = int(line.rsplit(":", 1)[1])
+                assert not port or port == bound
+                port = bound
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                assert response.status == 200
+                assert json.load(response) == {"status": "ok"}
+                conn.close()
+                assert archive.is_dir() and not (root / "recordings").exists()
+                assert not list(archive.iterdir())
+                service.send_signal(stop)
+                assert service.wait(timeout=10) == 0
+            finally:
+                if service.poll() is None:
+                    service.kill()
+
+    # A failed startup should leave existing data intact and identify the problem.
+    occupied = config.parent / "occupied"
+    occupied.write_text("preserve me")
+    for contents, expected in [
+        (None, "config"),
+        ("[broken", "config"),
+        ('archive_dir = ""', "archive_dir"),
+        ('archive_dir = "occupied"', "archive_dir"),
+        ('archive_dir = "recordings"\nlisten = "bogus"', "listen"),
+        ('archive_dir = "recordings"\nlistne = "0.0.0.0:80"', "listne"),
+    ]:
+        if contents is None:
+            config.unlink()
+        else:
+            config.write_text(contents)
+        result = subprocess.run(
+            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+        )
+        assert result.returncode == 1 and expected in result.stderr, result
+        assert occupied.read_text() == "preserve me"

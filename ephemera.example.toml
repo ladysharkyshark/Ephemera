@@ -1,0 +1,5 @@
+# Paths are relative to this file unless absolute.
+archive_dir = "recordings"
+
+# The HTTP API has no authentication. Keep it on loopback unless access is restricted.
+listen = "127.0.0.1:8787"
