@@ -1,6 +1,7 @@
 //! Kick discovery for the daemon and probe. Issued URLs stay inside the daemon.
 
 pub(crate) mod capture;
+pub(crate) mod chat;
 mod media;
 
 use std::ffi::{OsStr, OsString};
@@ -21,8 +22,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 pub(super) struct Broadcast {
     pub id: String,
-    master: Url,
+    master: Option<Url>,
     pub channel_id: u64,
+    pub chatroom_id: Option<u64>,
     pub start_utc_us: Option<i64>,
 }
 
@@ -30,7 +32,8 @@ impl Broadcast {
     /// Check the selected media window before reporting a usable live
     /// session. The subscription API must never expose either signed URL.
     pub(super) async fn check_media(&self, client: &Client) -> Result<capture::Selection> {
-        let source = media::select(client, &self.master).await?;
+        let source =
+            media::select(client, self.master.as_ref().ok_or("missing playback URL")?).await?;
         let window = media::window(client, &source.playlist).await?;
         Ok(capture::Selection {
             client: client.clone(),
@@ -81,6 +84,13 @@ fn start_time(value: &str) -> Option<i64> {
     Some(timestamp.as_microsecond())
 }
 
+pub(super) fn valid_broadcast_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub(super) fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>> {
     if info["slug"] != channel {
         return Err("unexpected channel in Kick response".into());
@@ -94,22 +104,17 @@ pub(super) fn broadcast(info: &Value, channel: &str) -> Result<Option<Broadcast>
     }
     let id = stream["vod_id"]
         .as_str()
-        .filter(|id| {
-            (1..=128).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        })
+        .filter(|id| valid_broadcast_id(id))
         .ok_or("invalid or missing broadcast ID")?;
-    let master = media::master_url(
-        info["playback_url"]
-            .as_str()
-            .ok_or("missing playback URL")?,
-    )?;
+    // Public chat can still be recorded while playback is unavailable.
+    let master = info["playback_url"]
+        .as_str()
+        .and_then(|url| media::master_url(url).ok());
     Ok(Some(Broadcast {
         id: id.to_owned(),
         master,
         channel_id: info["id"].as_u64().ok_or("missing channel ID")?,
+        chatroom_id: info["chatroom"]["id"].as_u64(),
         start_utc_us: stream["start_time"].as_str().and_then(start_time),
     }))
 }
@@ -236,10 +241,8 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
         };
     };
     println!("Channel info HTTP 200, live");
-    let (source, vod) = tokio::join!(
-        media::select(&client, &live.master),
-        vod_status(&client, &live)
-    );
+    let master = live.master.as_ref().ok_or("missing playback URL")?;
+    let (source, vod) = tokio::join!(media::select(&client, master), vod_status(&client, &live));
     match vod {
         Ok(status) => println!("VOD {status}"),
         Err(error) => println!("VOD unknown ({error})"),
@@ -258,7 +261,8 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
     loop {
         if !refreshed && start.elapsed() >= refresh_at {
             let next = live.renew(discover(&client, channel, cookie).await?)?;
-            let renewal = media::select(&client, &next.master).await?;
+            let renewal =
+                media::select(&client, next.master.as_ref().ok_or("missing playback URL")?).await?;
             renewal.report();
             println!(
                 "Same broadcast, master URL changed {}, rendition URL changed {}",

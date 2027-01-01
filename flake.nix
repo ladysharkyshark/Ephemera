@@ -9,7 +9,7 @@
       workspaceTools = with pkgs; [
         cargo rustc rustfmt clippy git coreutils pkg-config sqlite
       ];
-      # Both shells run the loopback HTTP and SSE tests with Python's standard library.
+      # Headless shells can run loopback HTTP and SSE tests with Python's standard library.
       headlessTools = workspaceTools ++ [ pkgs.python3 ];
       gst = pkgs.gst_all_1;
       # GStreamer bindings are only used by the playback experiments.
@@ -20,6 +20,11 @@
     in {
       devShells.x86_64-linux.kick = pkgs.mkShell {
         packages = headlessTools ++ (with pkgs; [ firefox ffmpeg-full ruff ]);
+      };
+
+      # Guest WebSocket capture and SQLite history work without a media runtime.
+      devShells.x86_64-linux.chat = pkgs.mkShell {
+        packages = headlessTools;
       };
 
       devShells.x86_64-linux.ci = pkgs.mkShell {

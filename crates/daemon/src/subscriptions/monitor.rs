@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ephemera_api::{SubscriptionError, SubscriptionStatus};
+use ephemera_api::{SubscriptionError, SubscriptionStatus, chat::ChatStatus};
 use ephemerad::recording::{BroadcastId, Journal, Recording};
 use jiff::Timestamp;
 use reqwest::Client;
@@ -15,6 +15,7 @@ use super::Snapshot;
 use crate::kick::{
     self, Broadcast,
     capture::{Capture, Selection},
+    chat,
 };
 
 const POLL_SECONDS: u64 = 15;
@@ -22,6 +23,10 @@ const FIRST_RETRY_SECONDS: u64 = 5;
 const MAX_RETRY_SECONDS: u64 = 300;
 
 pub(crate) trait Feed: Send + Sync + 'static {
+    fn chat_service(&self) -> Option<chat::Service> {
+        None
+    }
+
     fn discover(
         &self,
         channel: &str,
@@ -33,6 +38,10 @@ pub(crate) trait Feed: Send + Sync + 'static {
 }
 
 impl Feed for Client {
+    fn chat_service(&self) -> Option<chat::Service> {
+        Some(chat::Service::new(self.clone()))
+    }
+
     async fn discover(&self, channel: &str) -> Result<Option<Broadcast>, SubscriptionError> {
         kick::discover(self, channel, None)
             .await
@@ -74,6 +83,7 @@ pub(super) fn start(
 // also excludes another channel reporting the same broadcast simultaneously.
 struct Recorder {
     capture: Capture,
+    chat: Option<chat::Capture>,
     live: Broadcast,
     _lease: File,
 }
@@ -81,8 +91,30 @@ struct Recorder {
 impl Recorder {
     async fn close(active: &mut Option<Self>) {
         if let Some(recorder) = active.take() {
-            recorder.capture.stop().await;
+            tokio::join!(recorder.capture.stop(), async {
+                if let Some(chat) = recorder.chat {
+                    chat.stop().await;
+                }
+            });
         }
+    }
+
+    fn video(journal: Journal, channel: &str, updates: &watch::Sender<Snapshot>) -> Capture {
+        let channel = channel.to_owned();
+        let updates = updates.clone();
+        let id = journal.recording().broadcast.id.clone();
+        Capture::start(journal, move |status| {
+            updates.send_if_modified(|view| {
+                let Some(row) = view.get_mut(&channel) else {
+                    return false;
+                };
+                if row.broadcast_id.as_ref() != Some(&id) || row.capture.as_ref() == Some(&status) {
+                    return false;
+                }
+                row.capture = Some(status);
+                true
+            });
+        })
     }
 
     async fn attach<'a>(
@@ -91,77 +123,116 @@ impl Recorder {
         live: Broadcast,
         channel: &str,
         updates: &watch::Sender<Snapshot>,
+        feed: &impl Feed,
     ) -> Result<&'a mut Self, SubscriptionError> {
-        if active
-            .as_ref()
-            .is_some_and(|r| r.live.id != live.id || r.capture.selection.is_closed())
-        {
+        if active.as_ref().is_some_and(|r| r.live.id != live.id) {
             Self::close(active).await;
         }
-        match active {
-            Some(recorder) => {
-                recorder.live = recorder
-                    .live
-                    .renew(Some(live))
-                    .map_err(|_| SubscriptionError::Platform)?;
-                Ok(recorder)
-            }
-            None => {
-                let root = root.to_owned();
-                let (journal, live, lease) =
-                    tokio::task::spawn_blocking(move || Self::open(&root, live))
-                        .await
-                        .map_err(|_| SubscriptionError::Storage)??;
-                let channel = channel.to_owned();
-                let updates = updates.clone();
-                let id = live.id.clone();
-                let capture = Capture::start(journal, move |status| {
-                    updates.send_if_modified(|view| {
-                        let Some(row) = view.get_mut(&channel) else {
-                            return false;
-                        };
-                        if row.broadcast_id.as_ref() != Some(&id)
-                            || row.capture.as_ref() == Some(&status)
-                        {
-                            return false;
-                        }
-                        row.capture = Some(status);
-                        true
-                    });
-                });
-                Ok(active.insert(Self {
-                    capture,
-                    live,
-                    _lease: lease,
-                }))
-            }
-        }
-    }
-
-    fn open(root: &Path, live: Broadcast) -> Result<(Journal, Broadcast, File), SubscriptionError> {
         let identity = BroadcastId {
             platform: "kick".into(),
             id: live.id.clone(),
         };
         let directory = root.join("kick").join(&live.id);
-        fs::create_dir_all(&directory).map_err(|_| SubscriptionError::Storage)?;
-        let lease = File::open(&directory).map_err(|_| SubscriptionError::Storage)?;
+        let recorder = match active {
+            Some(recorder) => {
+                recorder.live = recorder
+                    .live
+                    .renew(Some(live))
+                    .map_err(|_| SubscriptionError::Platform)?;
+                // A failed media worker can be replaced under the same lease
+                // without dropping the chat subscription.
+                if recorder.capture.selection.is_closed() {
+                    let path = directory.clone();
+                    let id = identity.clone();
+                    let journal = tokio::task::spawn_blocking(move || Journal::open(&path, &id))
+                        .await
+                        .map_err(|_| SubscriptionError::Storage)?
+                        .map_err(|_| SubscriptionError::Storage)?;
+                    recorder.capture = Self::video(journal, channel, updates);
+                }
+                recorder
+            }
+            None => {
+                let path = directory.clone();
+                let id = identity.clone();
+                let start = live.start_utc_us;
+                let (journal, lease) =
+                    tokio::task::spawn_blocking(move || Self::open(&path, id, start))
+                        .await
+                        .map_err(|_| SubscriptionError::Storage)??;
+                updates.send_modify(|view| {
+                    if let Some(row) = view.get_mut(channel) {
+                        row.broadcast_id = Some(live.id.clone());
+                        row.capture = None;
+                        row.chat = Some(if live.chatroom_id.is_some() {
+                            ChatStatus::Connecting
+                        } else {
+                            ChatStatus::Unavailable
+                        });
+                        row.status = SubscriptionStatus::Checking;
+                        row.error = None;
+                        row.retry_after_seconds = None;
+                    }
+                });
+                active.insert(Self {
+                    capture: Self::video(journal, channel, updates),
+                    chat: None,
+                    live,
+                    _lease: lease,
+                })
+            }
+        };
+        if let Some(room) = recorder.live.chatroom_id
+            && recorder.chat.as_ref().is_none_or(|chat| chat.room != room)
+            && let Some(service) = feed.chat_service()
+        {
+            if let Some(old) = recorder.chat.take() {
+                old.stop().await;
+            }
+            let channel = channel.to_owned();
+            let updates = updates.clone();
+            recorder.chat = Some(chat::Capture::start(
+                service,
+                directory,
+                identity,
+                recorder.live.channel_id,
+                room,
+                move |status| {
+                    updates.send_if_modified(|view| {
+                        let Some(row) = view.get_mut(&channel) else {
+                            return false;
+                        };
+                        row.chat.replace(status) != Some(status)
+                    });
+                },
+            ));
+        }
+        Ok(recorder)
+    }
+
+    fn open(
+        directory: &Path,
+        identity: BroadcastId,
+        start: Option<i64>,
+    ) -> Result<(Journal, File), SubscriptionError> {
+        fs::create_dir_all(directory).map_err(|_| SubscriptionError::Storage)?;
+        let lease = File::open(directory).map_err(|_| SubscriptionError::Storage)?;
         lease.try_lock().map_err(|_| SubscriptionError::Storage)?;
-        let journal = match Journal::open(&directory, &identity) {
+        let journal = match Journal::open(directory, &identity) {
             Ok(journal) => journal,
             // An interruption before the first commit can leave an empty
             // SQLite file. create refuses an existing schema or version.
             Err(_) => Journal::create(
-                &directory,
+                directory,
                 Recording {
                     broadcast: identity,
-                    platform_start_utc_us: live.start_utc_us.ok_or(SubscriptionError::Platform)?,
+                    platform_start_utc_us: start.ok_or(SubscriptionError::Platform)?,
                     capture_start_utc_us: Timestamp::now().as_microsecond(),
                 },
             )
             .map_err(|_| SubscriptionError::Storage)?,
         };
-        Ok((journal, live, lease))
+        Ok((journal, lease))
     }
 }
 
@@ -189,7 +260,9 @@ async fn run(
                 Ok(SubscriptionStatus::Offline)
             }
             Ok(Some(live)) => {
-                match Recorder::attach(&mut active, &directory, live, &channel, &updates).await {
+                match Recorder::attach(&mut active, &directory, live, &channel, &updates, &feed)
+                    .await
+                {
                     Err(error) => Err(error),
                     Ok(recorder) => tokio::select! {
                         biased;
@@ -225,6 +298,7 @@ async fn run(
             row.broadcast_id = active.as_ref().map(|r| r.live.id.clone());
             if row.broadcast_id != before.broadcast_id {
                 row.capture = None;
+                row.chat = None;
             }
             row.error = error;
             row.retry_after_seconds = error.map(|_| delay);
@@ -242,9 +316,6 @@ async fn run(
             };
             // The live window keeps advancing during rediscovery. Avoid
             // hammering /info if a segment or rendition stays unavailable.
-            if failure.is_none() {
-                Recorder::close(&mut active).await;
-            }
             let now = tokio::time::Instant::now();
             let next = deadline
                 .deadline()

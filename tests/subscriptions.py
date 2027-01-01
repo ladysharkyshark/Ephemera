@@ -84,6 +84,26 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert other.returncode == 1 and b"archive already in use" in other.stderr
         assert request(port, "GET", "/subscriptions") == (200, [])
+        chat = "/recordings/kick/missing/chat"
+        valid = "?start_us=0&end_us=10"
+        for query in (
+            "",
+            "?start_us=0",
+            "?start_us=-1&end_us=2",
+            "?start_us=5&end_us=5",
+            "?start_us=private&end_us=1",
+            valid + "&unknown=private",
+            valid + "&limit=0",
+            valid + "&limit=501",
+            valid + "&after_us=0",
+            valid + "&after_us=0&after_sequence=3&through_sequence=2",
+            valid + "&after_us=10&after_sequence=1&through_sequence=2",
+        ):
+            assert request(port, "GET", chat + query)[0] == 400
+        traversal = chat.replace("missing", "..%2Fprivate")
+        assert request(port, "GET", traversal + valid)[0] == 400
+        assert request(port, "GET", chat + valid)[0] == 404
+        assert not (settings.parent / "kick").exists()
         assert request(port, "GET", item)[0] == 404
         assert request(port, "PATCH", item, {"enabled": False})[0] == 404
         assert request(port, "DELETE", item)[0] == 404
@@ -146,6 +166,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request(port, "GET", item)[0] == 404
     with daemon(config) as port:
         assert request(port, "GET", "/subscriptions") == (200, [])
+        kick = settings.parent / "kick"
+        kick.mkdir()
+        (root / "journal.sqlite3").write_text("private")
+        (kick / "missing").symlink_to(root, target_is_directory=True)
+        assert request(port, "GET", chat + valid)[0] == 404
 
     for bad in ('{"../private":true}', '{"private":', '{"Uppercase":true}'):
         settings.write_text(bad)

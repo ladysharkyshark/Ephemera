@@ -1,3 +1,4 @@
+mod chat;
 mod sources;
 
 use std::{
@@ -10,7 +11,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use super::{
     AudioTrack, BroadcastId, FragmentId, Interval, Recording, Recovery, Result, Source, Timeline,
 };
+pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
 pub use sources::{AudioFragment, SourceFragment};
+
+const VERSION: i64 = 3;
 
 /// One SQLite database in each recording directory. No media request URLs,
 /// credentials or personal playback state belong here.
@@ -61,6 +65,7 @@ impl Journal {
         }
         tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute_batch(include_str!("sources.sql"))?;
+        tx.execute_batch(include_str!("chat.sql"))?;
         tx.execute(
             "INSERT INTO recording (singleton, platform, broadcast_id, platform_start_utc_us,
                                     capture_start_utc_us) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -79,9 +84,22 @@ impl Journal {
     pub fn open(directory: &Path, expected: &BroadcastId) -> Result<Self> {
         let mut db = connect(directory, false)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if !matches!(version, 1 | 2) {
+        if !(1..=VERSION).contains(&version) {
             return Err("unsupported recording journal version".into());
         }
+        let recording = Self::read_recording(&db, expected)?;
+        if version < VERSION {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if version == 1 {
+                tx.execute_batch(include_str!("sources.sql"))?;
+            }
+            tx.execute_batch(include_str!("chat.sql"))?;
+            tx.commit()?;
+        }
+        Self::load(db, recording, directory)
+    }
+
+    fn read_recording(db: &Connection, expected: &BroadcastId) -> Result<Recording> {
         let recording = db.query_row(
             "SELECT platform, broadcast_id, platform_start_utc_us, capture_start_utc_us
              FROM recording WHERE singleton = 1",
@@ -100,12 +118,7 @@ impl Journal {
         if &recording.broadcast != expected {
             return Err("journal belongs to another broadcast".into());
         }
-        if version == 1 {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(include_str!("sources.sql"))?;
-            tx.commit()?;
-        }
-        Self::load(db, recording, directory)
+        Ok(recording)
     }
 
     /// Returns false for an identical delivery, even if recovery has since
@@ -194,7 +207,11 @@ impl Journal {
 
     /// Chat history may arrive before any media and in any order.
     pub fn observe_chat(&mut self, utc_us: i64) -> Result<()> {
-        self.db.execute(
+        Self::observe_chat_on(&self.db, utc_us)
+    }
+
+    fn observe_chat_on(db: &Connection, utc_us: i64) -> Result<()> {
+        db.execute(
             "UPDATE recording SET earliest_chat_utc_us = ?1, revision = revision + 1
              WHERE earliest_chat_utc_us IS NULL OR earliest_chat_utc_us > ?1",
             [utc_us],

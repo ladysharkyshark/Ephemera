@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod chat_tests;
 mod monitor;
 mod store;
 #[cfg(test)]
@@ -12,12 +14,17 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use axum::extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection};
+use axum::extract::{
+    DefaultBodyLimit, Path, Query, State,
+    rejection::{JsonRejection, QueryRejection},
+};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
+use ephemera_api::chat::{ChatPage, ChatQuery};
 use ephemera_api::{NewSubscription, Subscription, SubscriptionEdit, SubscriptionStatus};
+use ephemerad::recording::{BroadcastId, chat_history};
 use futures_util::stream;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -29,6 +36,7 @@ type Snapshot = BTreeMap<String, Subscription>;
 struct Api {
     commands: mpsc::Sender<Command>,
     current: watch::Receiver<Snapshot>,
+    directory: PathBuf,
 }
 
 enum Edit {
@@ -101,6 +109,39 @@ async fn delete(State(api): State<Api>, Path(channel): Path<String>) -> Response
     api.edit(channel, Edit::Delete).await
 }
 
+async fn history(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    query: Result<Query<ChatQuery>, QueryRejection>,
+) -> Result<Json<ChatPage>, StatusCode> {
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !kick::valid_broadcast_id(&id) || !query.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    tokio::task::spawn_blocking(move || {
+        let platform = api.directory.join("kick");
+        let directory = platform.join(&id);
+        if !platform.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !directory
+                .join("journal.sqlite3")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let expected = BroadcastId {
+            platform: "kick".into(),
+            id,
+        };
+        chat_history(&directory, &expected, &query)
+            .map(Json)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
 async fn events(State(api): State<Api>) -> impl IntoResponse {
     // Every event is a full snapshot. A slow client can skip intermediate
     // updates without missing a deletion or blocking the monitor.
@@ -132,6 +173,7 @@ fn initial(channel: &str, enabled: bool) -> Subscription {
         error: None,
         retry_after_seconds: None,
         capture: None,
+        chat: None,
     }
 }
 
@@ -154,8 +196,13 @@ pub(super) fn open(
             get(item).patch(update).delete(delete),
         )
         .route("/events", get(events))
+        .route("/recordings/kick/{id}/chat", get(history))
         .layer(DefaultBodyLimit::max(4096))
-        .with_state(Api { commands, current });
+        .with_state(Api {
+            commands,
+            current,
+            directory: directory.clone(),
+        });
 
     let manage = async move {
         let start = |channel: &str| {

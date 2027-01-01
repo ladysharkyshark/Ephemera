@@ -49,17 +49,21 @@ no time was lost.
 Pass the original chat timestamp to `playback_at_utc`. A message during a
 gap has no playback instant. At a jump, playback resumes with the first
 frame after the gap and only messages that belong to that footage.
-`observe_chat` tracks the earliest timestamp. Message archival is separate.
+The [chat writer](chat.md) records each message and updates the earliest
+chat timestamp in the same transaction. Chat history returns the timeline
+revision it read. Compare revisions before mapping a page to playable time.
 
 ## Journal writes
 
 `Journal::create` initializes `journal.sqlite3` in a recording directory.
 `Journal::open` requires a matching platform and broadcast ID. The
-[original schema](../crates/daemon/src/recording/schema.sql) and
-[source tables](../crates/daemon/src/recording/sources.sql) use SQLite
-`user_version = 2` and full synchronous writes. Opening a matching v1
-journal adds the source tables in one transaction and preserves its
-original clocks, intervals and revision. Unknown versions are refused.
+[original schema](../crates/daemon/src/recording/schema.sql),
+[source tables](../crates/daemon/src/recording/sources.sql) and
+[chat tables](../crates/daemon/src/recording/chat.sql) use SQLite
+`user_version = 3` and full synchronous writes. Opening a matching v1
+or v2 journal for recording adds the missing tables in one transaction
+and preserves its clocks, intervals and revision. Reading chat over HTTP
+leaves older schemas intact. Unknown versions are refused.
 
 The session holds the recording directory lock while checking stored
 files. `Journal::open` queues these checks. Call `check_next_source`
