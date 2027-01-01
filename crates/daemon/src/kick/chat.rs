@@ -7,6 +7,7 @@ mod protocol;
 mod tests;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ephemera_api::chat::ChatStatus;
@@ -17,6 +18,7 @@ use tokio::task::{self, JoinHandle};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::Result;
+use crate::storage::Reservation;
 pub(crate) use protocol::Service;
 
 pub(crate) struct Capture {
@@ -30,6 +32,7 @@ impl Capture {
         service: Service,
         directory: PathBuf,
         broadcast: BroadcastId,
+        reservation: Arc<Reservation>,
         channel: u64,
         room: u64,
         status: impl Fn(ChatStatus) + Send + Sync + 'static,
@@ -49,7 +52,12 @@ impl Capture {
                     drop(send);
                     stopping
                 };
-                let writer = persist(directory.clone(), broadcast.clone(), recv);
+                let writer = persist(
+                    directory.clone(),
+                    broadcast.clone(),
+                    reservation.clone(),
+                    recv,
+                );
                 let (stopping, _) = tokio::join!(network, writer);
                 if stopping {
                     break;
@@ -99,11 +107,16 @@ impl Service {
 async fn persist(
     directory: PathBuf,
     broadcast: BroadcastId,
+    reservation: Arc<Reservation>,
     mut updates: mpsc::Receiver<ChatUpdate>,
 ) -> Result<()> {
     const MAX_BATCH: usize = 64;
-    let mut writer =
-        task::spawn_blocking(move || ChatWriter::open(&directory, &broadcast)).await??;
+    let space = reservation.clone();
+    let mut writer = task::spawn_blocking(move || {
+        let _writing = space.writing(0).map_err(|_| "no chat space")?;
+        ChatWriter::open(&directory, &broadcast)
+    })
+    .await??;
     loop {
         // Coalesce busy chat into short transactions instead of syncing the
         // journal for each individual message. Channel closure wakes us early.
@@ -121,8 +134,12 @@ async fn persist(
         if stopping {
             batch.push(ChatUpdate::Stopped(Timestamp::now().as_microsecond()));
         }
+        let space = reservation.clone();
         writer = task::spawn_blocking(move || -> Result<_> {
-            writer.apply(batch)?;
+            let _writing = space.writing(0).map_err(|_| "no chat space")?;
+            writer.apply(batch).inspect_err(|err| {
+                space.error(&**err);
+            })?;
             Ok(writer)
         })
         .await??;

@@ -77,6 +77,12 @@
         packages = headlessTools;
       };
 
+      # Capacity and retention tests need only Cargo and the journal tools.
+      # rustix reads available space directly on the archive filesystem.
+      devShells.x86_64-linux.storage = pkgs.mkShell {
+        packages = workspaceTools;
+      };
+
       devShells.x86_64-linux.ci = pkgs.mkShell (playback // {
         packages = workspaceTools ++ desktopTools ++ [ python pkgs.ffmpeg ];
       });

@@ -28,6 +28,8 @@ struct Config {
     #[serde(default = "default_listen")]
     listen: SocketAddr,
     archive_dir: PathBuf,
+    #[serde(default)]
+    storage: storage::Policy,
 }
 
 fn default_listen() -> SocketAddr {
@@ -91,7 +93,8 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>
         );
     }
     let (stop, stopped) = oneshot::channel();
-    let (app, manage) = subscriptions::open(config.archive_dir, kick::client()?, stopped)?;
+    let storage = storage::Storage::new(config.archive_dir, config.storage)?;
+    let (app, manage) = subscriptions::open(storage, kick::client()?, stopped)?;
     let app = app.route(
         "/health",
         get(async || {

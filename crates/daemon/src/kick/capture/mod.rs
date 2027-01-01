@@ -22,6 +22,7 @@ pub(super) use playlist::Audio;
 use playlist::Delivery;
 
 use super::{Result, media};
+use crate::storage::Reservation;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const PARALLEL_DOWNLOADS: usize = 3;
@@ -244,10 +245,14 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub fn start(journal: Journal, progress: impl Fn(CaptureStatus) + Send + 'static) -> Self {
+    pub fn start(
+        journal: Journal,
+        reservation: Arc<Reservation>,
+        progress: impl Fn(CaptureStatus) + Send + 'static,
+    ) -> Self {
         let (selection, changes) = watch::channel(None);
         let (errors, failures) = mpsc::channel(1);
-        let task = task::spawn(run(journal, changes, errors, progress));
+        let task = task::spawn(run(journal, reservation, changes, errors, progress));
         Self {
             selection,
             failures,
@@ -263,6 +268,7 @@ impl Capture {
 
 async fn run(
     mut journal: Journal,
+    reservation: Arc<Reservation>,
     mut changes: watch::Receiver<Option<Arc<Selection>>>,
     errors: mpsc::Sender<SubscriptionError>,
     progress: impl Fn(CaptureStatus),
@@ -339,8 +345,26 @@ async fn run(
             _ = std::future::ready(()), if journal.checking_sources() => Action::Check,
         };
         let checking = matches!(action, Action::Check);
+        let space = reservation.clone();
         let result = task::spawn_blocking(move || {
-            let applied = action.apply(&mut journal);
+            let (size, video) = match &action {
+                Action::Save(_, fragment, bytes) => (
+                    bytes.len() as u64,
+                    matches!(fragment, SourceFragment::Video(_)),
+                ),
+                _ => (0, false),
+            };
+            // Include the staging file before crossing the first write
+            // boundary. A rejected save remains retryable in the live window.
+            let applied = space.writing(size).and_then(|_writing| {
+                let result = action
+                    .apply(&mut journal)
+                    .map_err(|err| space.error(&*err))?;
+                if video {
+                    space.resumed();
+                }
+                Ok(result)
+            });
             let status = (!journal.checking_sources()).then(|| journal.capture_status());
             (journal, applied, status)
         })
@@ -351,6 +375,7 @@ async fn run(
         journal = writer;
         match status {
             Some(Ok(status)) => {
+                reservation.measured_rate(status.media_bytes_per_second);
                 let since = report.as_ref().map_or_else(Instant::now, |(time, _)| *time);
                 report = Some((since, status));
             }
@@ -373,11 +398,11 @@ async fn run(
                     let _ = errors.try_send(SubscriptionError::Media);
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                let _ = errors.try_send(error);
                 if checking {
                     return;
                 }
-                let _ = errors.try_send(SubscriptionError::Storage);
             }
         }
     }

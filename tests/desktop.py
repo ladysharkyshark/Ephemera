@@ -240,6 +240,15 @@ def run(binary, base, api, start_growth, fps):
             )
             click(290, 36)
             button("recordings", 1096, 290)
+            click(914, 120)
+            # Expansion moves the primary play button below the storage panel.
+            button("storage", 1096, 486)
+            storage = api("/storage")
+            assert storage["active_bytes"] >= api(ITEM)["capture"]["stored_bytes"]
+            assert storage["filesystems"][0]["forecast_bytes"] == 3_600_000_000
+            assert storage["recordings"][0]["protection"] == "active"
+            click(914, 120)
+            button("library", 1096, 290)
             click(892, 302)
             wait(lambda: 0 < frame() < 2 * fps, "beginning")
             key("space")
@@ -351,6 +360,9 @@ def run(binary, base, api, start_growth, fps):
             start_growth()
             wait(lambda: frame() >= 12 * fps, "new media")
             wait(lambda: api(ITEM)["status"] == "offline", "completed recording", 20)
+            storage = api("/storage")
+            assert storage["completed_bytes"] > 0 and storage["active_bytes"] == 0
+            assert storage["filesystems"][0]["forecast_bytes"] == 0
             wait(lambda: progress().get("finished"), "end of recording")
             wait(lambda: frame() == 14 * fps - 1, "final frame", 2)
             key("Escape")

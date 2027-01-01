@@ -12,7 +12,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::extract::{
     DefaultBodyLimit, Path, Query, State,
@@ -38,7 +38,7 @@ pub(crate) use monitor::Feed;
 struct Api {
     commands: mpsc::Sender<Command>,
     current: watch::Receiver<Snapshot>,
-    directory: PathBuf,
+    storage: Arc<storage::Storage>,
 }
 
 enum Edit {
@@ -121,17 +121,26 @@ async fn history(
         return Err(StatusCode::BAD_REQUEST);
     }
     tokio::task::spawn_blocking(move || {
-        let directory = storage::recording(&api.directory, &id)?;
+        let recording = storage::recording(&api.storage.root, &id)?;
         let expected = BroadcastId {
             platform: "kick".into(),
             id,
         };
-        chat_history(&directory, &expected, &query)
+        chat_history(&recording.directory, &expected, &query)
             .map(Json)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+async fn capacity(
+    State(api): State<Api>,
+) -> Result<Json<ephemera_api::storage::StorageStatus>, StatusCode> {
+    tokio::task::spawn_blocking(move || api.storage.status().map(Json))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn events(State(api): State<Api>) -> impl IntoResponse {
@@ -170,10 +179,11 @@ fn initial(channel: &str, enabled: bool) -> Subscription {
 }
 
 pub(super) fn open(
-    directory: PathBuf,
+    storage: Arc<storage::Storage>,
     client: impl monitor::Feed + Clone,
     mut stop: oneshot::Receiver<()>,
 ) -> std::io::Result<(Router, impl Future<Output = ()>)> {
+    let directory = storage.root.clone();
     let mut settings = store::load(&directory)?;
     let snapshot: Snapshot = settings
         .iter()
@@ -189,21 +199,23 @@ pub(super) fn open(
             get(item).patch(update).delete(delete),
         )
         .route("/events", get(events))
+        .route("/storage", get(capacity))
         .route("/recordings/kick/{id}/chat", get(history))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(Api {
             commands,
             current,
-            directory: directory.clone(),
+            storage: storage.clone(),
         })
         .merge(playback.clone().router());
 
     let manage = async move {
         let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+        let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
         let start = |channel: &str| {
             monitor::start(
                 channel.to_owned(),
-                directory.clone(),
+                storage.clone(),
                 client.clone(),
                 updates.clone(),
             )
@@ -220,6 +232,14 @@ pub(super) fn open(
                 _ = &mut stop => break,
                 _ = reap.tick() => {
                     playback.expire();
+                    if maintenance.as_ref().is_none_or(|t| t.is_finished()) {
+                        let storage = storage.clone();
+                        maintenance = Some(tokio::task::spawn_blocking(move || {
+                            if storage.maintain().is_err() {
+                                eprintln!("ephemerad: cannot check archive capacity");
+                            }
+                        }));
+                    }
                     continue;
                 }
                 command = requests.recv() => command,
@@ -307,6 +327,9 @@ pub(super) fn open(
         drop(requests);
         for worker in workers.into_values() {
             worker.stop().await;
+        }
+        if let Some(task) = maintenance {
+            let _ = task.await;
         }
     };
     Ok((app, manage))

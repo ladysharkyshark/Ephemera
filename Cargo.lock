@@ -718,6 +718,7 @@ dependencies = [
  "m3u8-rs",
  "reqwest",
  "rusqlite",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2",

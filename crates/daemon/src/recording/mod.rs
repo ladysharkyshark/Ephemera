@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub use ephemera_api::playback::{PlayableRange, Source, Video};
 pub use journal::{
     AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent, SourceFile, SourceFragment,
-    SourceSnapshot, chat_history, recording_summary, source_snapshot,
+    SourceSnapshot, chat_history, finish_recording, owned_sources, recording_summary,
+    recording_usage, source_snapshot,
 };
 pub use timeline::{Position, Timeline};
 

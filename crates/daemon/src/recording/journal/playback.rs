@@ -17,7 +17,8 @@ impl Journal {
     pub fn observe_channel(&self, channel: &str) -> Result<()> {
         validate_label(channel)?;
         self.db.execute(
-            "UPDATE recording SET channel = ?1 WHERE channel IS NULL",
+            "UPDATE recording SET channel = coalesce(channel, ?1), completed_utc_us = NULL
+             WHERE channel IS NULL OR completed_utc_us IS NOT NULL",
             [channel],
         )?;
         Ok(())
@@ -37,7 +38,7 @@ pub struct SourceFile {
 impl SourceFile {
     pub fn read(&self, directory: &Path) -> Result<Vec<u8>> {
         let source = directory.join("source");
-        let path = source.join(format!("{}-{}.ts", self.track, self.span.start));
+        let path = source.join(super::sources::file_name(&self.track, self.span.start)?);
         if self.bytes > SEGMENT_LIMIT as u64
             || directory
                 .parent()

@@ -4,11 +4,10 @@
 The daemon needs `ffprobe` on `PATH`. The default, CI and Kick shells provide it. No
 browser, login or connected player is required.
 
-**Watch the archive volume.** An 8 Mbit/s stream adds about 3.6 GB per
-hour. Three such streams add 10.8 GB per hour, plus separate audio and
-journal overhead. Disable or delete a subscription to stop recording.
-Both operations preserve existing files. [Automatic space management](https://github.com/ladysharkyshark/Ephemera/issues/11)
-is still pending.
+An 8 Mbit/s stream adds about 3.6 GB per hour. The default
+[storage policy](storage.md) requires 15.8 GB free to start three such
+streams together. Disable or delete a subscription to stop recording.
+Both operations preserve existing files.
 
 ## What gets stored
 
@@ -94,6 +93,7 @@ active session once recovery is complete and media updates arrive.
 | `video_fragments` | Verified or repaired video files |
 | `audio_fragments` | Verified separate audio files. Muxed audio is already in the video count. |
 | `stored_bytes` | Combined verified media bytes |
+| `media_bytes_per_second` | Sum of the measured rates for playlists with at least 30 seconds of verified media |
 | `video_gap_us` | Unfilled time between the first and last observed video boundaries |
 | `audio_gap_us` | Unfilled time summed over separate audio playlists |
 | `degraded_fragments` | Playable video fragments flagged for repair |

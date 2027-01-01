@@ -1,5 +1,6 @@
 mod chat;
 mod playback;
+mod retention;
 mod sources;
 
 use std::{
@@ -14,9 +15,10 @@ use super::{
 };
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
 pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
+pub use retention::{finish_recording, owned_sources, recording_usage};
 pub use sources::{AudioFragment, SourceFragment};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// One SQLite database in each recording directory. No media request URLs,
 /// credentials or personal playback state belong here.
@@ -85,6 +87,7 @@ impl Journal {
         tx.execute_batch(include_str!("sources.sql"))?;
         tx.execute_batch(include_str!("chat.sql"))?;
         tx.execute_batch(include_str!("playback.sql"))?;
+        tx.execute_batch(include_str!("retention.sql"))?;
         tx.execute(
             "INSERT INTO recording (singleton, platform, broadcast_id, platform_start_utc_us,
                                     capture_start_utc_us) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -112,7 +115,10 @@ impl Journal {
             if version < 3 {
                 tx.execute_batch(include_str!("chat.sql"))?;
             }
-            tx.execute_batch(include_str!("playback.sql"))?;
+            if version < 4 {
+                tx.execute_batch(include_str!("playback.sql"))?;
+            }
+            tx.execute_batch(include_str!("retention.sql"))?;
             tx.commit()?;
         }
         Self::load(db, recording, directory)

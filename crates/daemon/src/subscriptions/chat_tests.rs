@@ -149,7 +149,7 @@ async fn reconnects_with_live_overlap_during_media_failure_and_drains_on_stop() 
     };
     let platform_task = tokio::spawn(async move { axum::serve(api, platform).await.unwrap() });
     let (stop, stopped) = oneshot::channel();
-    let (app, manage) = open(dir.path().to_owned(), feed, stopped).unwrap();
+    let (app, manage) = open(crate::storage::Storage::fixture(dir.path()), feed, stopped).unwrap();
     let manager = tokio::spawn(manage);
     let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", local.local_addr().unwrap());

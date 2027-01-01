@@ -61,6 +61,19 @@ with tempfile.TemporaryDirectory() as tmp:
                 response = conn.getresponse()
                 assert response.status == 200
                 assert json.load(response) == {"status": "ok"}
+                conn.request("GET", "/storage")
+                response = conn.getresponse()
+                assert response.status == 200
+                status = json.load(response)
+                assert status["retention"] == "notify"
+                assert status["completed_target_bytes"] == 500_000_000_000
+                assert status["recordings"] == status["interruptions"] == []
+                (volume,) = status["filesystems"]
+                assert volume["device"] == archive.stat().st_dev
+                assert volume["minimum_free_bytes"] == 5_000_000_000
+                assert volume["forecast_bytes"] == volume["writing_bytes"] == 0
+                filesystem = os.statvfs(archive)
+                assert volume["available_bytes"] <= filesystem.f_blocks * filesystem.f_frsize
                 conn.close()
                 assert archive.is_dir() and not (root / "recordings").exists()
                 assert not list(archive.iterdir())
@@ -83,13 +96,15 @@ with tempfile.TemporaryDirectory() as tmp:
         ('archive_dir = ""', "archive_dir"),
         ('archive_dir = "recordings"\nlisten = "bogus"', "listen"),
         ('archive_dir = "recordings"\nlistne = "0.0.0.0:80"', "listne"),
+        ('archive_dir = "recordings"\n[storage]\nretention = "delete_expired"', "expiry"),
+        ('archive_dir = "recordings"\n[storage]\nretention = "delete_all"', "retention"),
     ]:
         if contents is None:
             config.unlink()
         else:
             config.write_text(contents)
         result = subprocess.run(
-            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5, check=False
         )
         assert result.returncode == 1 and expected in result.stderr, result
 
@@ -100,7 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
         endpoint = f"{address[0]}:{address[1]}"
         config.write_text(f'listen = "{endpoint}"\narchive_dir = "unused"\n')
         result = subprocess.run(
-            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+            [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5, check=False
         )
         assert result.returncode == 1 and f"bind {endpoint}" in result.stderr, result
         assert not result.stdout, result
@@ -111,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
     occupied.write_text("preserve me")
     config.write_text(f'listen = "{endpoint}"\narchive_dir = "occupied"\n')
     result = subprocess.run(
-        [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5
+        [binary, config], cwd=root, env=env, capture_output=True, text=True, timeout=5, check=False
     )
     assert result.returncode == 1 and "archive_dir" in result.stderr, result
     assert not result.stdout, result

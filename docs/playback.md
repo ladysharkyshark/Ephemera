@@ -109,6 +109,9 @@ uses its three-letter ISO 639-2 equivalent when available.
   state holds metadata and source identities. Up to 32 sessions can
   coexist. Idle sessions expire after 120 seconds. After a long pause
   or daemon restart, open a new session and resume by broadcast offset.
+- [Retention](storage.md) protects the whole recording for the session
+  lifetime. A request already reading a source keeps protection until its
+  read finishes, even if the session expires or closes in the meantime.
 - Manifest responses use `no-store`. Media URLs are immutable within a
   session and support one byte range per request. No source path, signed
   media URL, credential or platform header is needed by the player.

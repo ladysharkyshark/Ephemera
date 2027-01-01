@@ -37,7 +37,7 @@ const MAX_SESSIONS: usize = 32;
 const INTERNAL: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
 
 struct Session {
-    directory: PathBuf,
+    recording: storage::ReadLease,
     broadcast: BroadcastId,
     view: Mutex<Presentation>,
 }
@@ -52,11 +52,11 @@ impl Session {
             if active.as_ref().is_some_and(|row| row.capture.is_none()) {
                 return Ok(view);
             }
-            let directory = storage::recording(&api.directory, &self.broadcast.id)
+            let recording = storage::recording(&api.directory, &self.broadcast.id)
                 .map_err(|_| StatusCode::GONE)?;
             let growing = active.is_some();
             if let Some(mut snapshot) =
-                source_snapshot(&directory, &self.broadcast, view.cursor(growing))
+                source_snapshot(&recording.directory, &self.broadcast, view.cursor(growing))
                     .map_err(|_| INTERNAL)?
             {
                 snapshot.summary.growing = growing;
@@ -129,7 +129,7 @@ impl Playback {
     }
 
     fn presentation(&self, id: String) -> Result<Session, StatusCode> {
-        let directory = storage::recording(&self.directory, &id)?;
+        let recording = storage::recording(&self.directory, &id)?;
         let active = self.active(&id);
         if active.as_ref().is_some_and(|row| row.capture.is_none()) {
             // The capture worker publishes its first status after checking
@@ -140,12 +140,12 @@ impl Playback {
             platform: "kick".into(),
             id,
         };
-        let mut snapshot = source_snapshot(&directory, &broadcast, None)
+        let mut snapshot = source_snapshot(&recording.directory, &broadcast, None)
             .map_err(|_| INTERNAL)?
             .ok_or(INTERNAL)?;
         snapshot.summary.growing = active.is_some();
         Ok(Session {
-            directory,
+            recording,
             broadcast,
             view: Mutex::new(Presentation::new(snapshot)),
         })
@@ -164,7 +164,7 @@ async fn library(State(api): State<Playback>) -> Result<Json<Vec<RecordingSummar
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
-            let Ok(directory) = storage::recording(&api.directory, &id) else {
+            let Ok(recording) = storage::recording(&api.directory, &id) else {
                 continue;
             };
             let broadcast = BroadcastId {
@@ -172,7 +172,7 @@ async fn library(State(api): State<Playback>) -> Result<Json<Vec<RecordingSummar
                 id,
             };
             // One incomplete or incompatible recording cannot hide the rest.
-            if let Ok(mut row) = recording_summary(&directory, &broadcast) {
+            if let Ok(mut row) = recording_summary(&recording.directory, &broadcast) {
                 row.growing = api.active(&broadcast.id).is_some();
                 rows.push(row);
             }
@@ -330,7 +330,7 @@ async fn media(
         let data = selection
             .segment
             .file
-            .read(&session.directory)
+            .read(&session.recording.directory)
             .map_err(|_| StatusCode::GONE)?;
         Ok::<_, StatusCode>((selection, data))
     })
