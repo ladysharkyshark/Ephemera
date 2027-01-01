@@ -73,6 +73,15 @@ history, open a fresh session and seek with the saved broadcast offset.
 Refresh the session after a window ends to discover any later windows.
 The session's ranges are authoritative for its own player clock.
 
+If a later video fragment arrives first, a growing session keeps its
+current MPD dynamic for up to 15 seconds from the first refresh that sees
+the hole. It publishes continuous footage as it arrives. The recording's
+`end_us` can temporarily be ahead of the last playable range in the session.
+Opening a new session still shows all available windows immediately.
+The first refresh after the deadline or the end of capture publishes any
+remaining windows separately. Only confirmed permanent losses shorten
+the playback clock.
+
 ## Track selection and lifetime
 
 The MPD offers the captured source video and an adaptation set per
@@ -115,6 +124,15 @@ uses its three-letter ISO 639-2 equivalent when available.
 | 503 | The worker is still checking previously recorded sources. Retry after capture status appears. |
 
 ## Playback findings
+
+A public 1080p60 stream exposed a race during manifest refresh.
+One two-second fragment arrived about seven seconds after a later fragment.
+The old session had already made its first MPD static. At the same journal
+revision, a fresh session had continuous video, but the original session
+still reported a gap. At the end of a static MPD the desktop waits for
+Play to cross the gap. In a three-minute retest with the bounded wait, it
+passed temporary holes of two and six seconds in one growing window without
+user input. Playback can still buffer if the player catches up to capture.
 
 A signed-out public 1080p60 test exposed a problem with out-of-order
 capture. GStreamer 1.28.9 could crash during preroll if the initial live

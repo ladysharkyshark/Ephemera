@@ -184,6 +184,90 @@ fn fragment(sequence: u64) -> Fragment {
     }
 }
 
+fn subscription() -> Subscription {
+    Subscription {
+        channel: "example".into(),
+        enabled: true,
+        status: SubscriptionStatus::Checking,
+        broadcast_id: Some("test".into()),
+        error: None,
+        retry_after_seconds: None,
+        capture: None,
+        chat: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_gaps_wait_for_retries_but_release_on_timeout_or_finalization() {
+    for stop in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut journal = journal(dir.path());
+        let mut save = |start: i64| {
+            journal
+                .save_source(
+                    start * SECOND..(start + 2) * SECOND,
+                    SourceFragment::Video(fragment(start as u64 / 2)),
+                    b"video",
+                )
+                .unwrap();
+        };
+        let live = Subscription {
+            status: SubscriptionStatus::Live,
+            capture: Some(Default::default()),
+            ..subscription()
+        };
+        let (updates, current) =
+            watch::channel(subscriptions::Snapshot::from([("example".into(), live)]));
+        let api = Playback::new(dir.path().to_owned(), current);
+        save(0);
+        let session = api.presentation("test".into()).unwrap();
+        let refresh = || session.refresh(&api).unwrap();
+        let windows = || refresh().session("id".into()).unwrap().windows;
+
+        save(4);
+        assert_eq!(windows().len(), 1);
+        assert_eq!(windows()[0].playback_us, 0..2 * SECOND);
+        assert!(refresh().manifest(0).unwrap().contains(r#"type="dynamic""#));
+        tokio::time::advance(Duration::from_secs(7)).await;
+        save(6);
+        assert_eq!(windows().len(), 1);
+        save(2);
+        // The retry and a new, unrelated gap are seen in the same refresh.
+        save(10);
+        assert_eq!(windows()[0].playback_us, 0..8 * SECOND);
+        let restored = refresh().segment(0, 0, 2).unwrap();
+        assert_eq!(restored.segment.file.span.start, 2 * SECOND);
+
+        // Two new holes. A fresh seek sees all the available video. The
+        // original session must not reset its deadline on every write.
+        assert_eq!(windows().len(), 1);
+        tokio::time::advance(Duration::from_secs(14)).await;
+        save(14);
+        assert_eq!(windows().len(), 1);
+        let fresh = api.presentation("test".into()).unwrap();
+        let seek = fresh.refresh(&api).unwrap().session("id".into()).unwrap();
+        assert_eq!(seek.windows.len(), 3);
+
+        // Neither path changes the journal revision.
+        if stop {
+            updates.send_modify(|s| s.clear());
+        } else {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let tail = windows();
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0].playback_us, 0..8 * SECOND);
+        assert_eq!(tail[1].playback_us, 10 * SECOND..12 * SECOND);
+        assert_eq!(tail[2].playback_us, 14 * SECOND..16 * SECOND);
+        let view = refresh();
+        assert!(view.manifest(0).unwrap().contains(r#"type="static""#));
+        assert_eq!(
+            view.manifest(2).unwrap().contains(r#"type="dynamic""#),
+            !stop
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn sessions_pin_numbering_across_backfill_boundary_correction_and_gaps() {
     let dir = tempdir().unwrap();
@@ -207,19 +291,7 @@ async fn sessions_pin_numbering_across_backfill_boundary_correction_and_gaps() {
         )
         .unwrap();
     updates.send_modify(|s| {
-        s.insert(
-            "example".into(),
-            Subscription {
-                channel: "example".into(),
-                enabled: true,
-                status: SubscriptionStatus::Checking,
-                broadcast_id: Some("test".into()),
-                error: None,
-                retry_after_seconds: None,
-                capture: None,
-                chat: None,
-            },
-        );
+        s.insert("example".into(), subscription());
     });
     assert_eq!(create().await.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
     updates.send_modify(|s| s.get_mut("example").unwrap().capture = Some(Default::default()));
@@ -228,7 +300,7 @@ async fn sessions_pin_numbering_across_backfill_boundary_correction_and_gaps() {
     let data = to_bytes(response.into_body(), 8192).await.unwrap();
     let session: PlaybackSession = serde_json::from_slice(&data).unwrap();
     let pinned = api.lease(&session.id).unwrap();
-    let cursor = pinned.refresh(&api).unwrap().cursor();
+    let cursor = pinned.refresh(&api).unwrap().cursor(true);
     assert!(
         source_snapshot(&directory, &pinned.broadcast, cursor)
             .unwrap()
