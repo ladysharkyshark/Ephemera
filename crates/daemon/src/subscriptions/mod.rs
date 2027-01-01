@@ -1,6 +1,8 @@
 //! The daemon owns edits and monitoring. An HTTP request or event stream can
 //! go away without cancelling an accepted edit or an active broadcast.
 
+#[cfg(test)]
+mod capture_tests;
 mod monitor;
 mod store;
 #[cfg(test)]
@@ -129,6 +131,7 @@ fn initial(channel: &str, enabled: bool) -> Subscription {
         broadcast_id: None,
         error: None,
         retry_after_seconds: None,
+        capture: None,
     }
 }
 

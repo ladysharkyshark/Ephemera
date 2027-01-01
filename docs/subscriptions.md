@@ -1,10 +1,9 @@
 # Kick subscriptions
 
 The daemon monitors public Kick channels while it runs, including when
-no client is open. A live session owns a recording journal and checks
-the highest available media playlist. **Video and audio fragments are
-not saved yet.** Fragment capture is tracked in
-[#6](https://github.com/ladysharkyshark/Ephemera/issues/6).
+no client is open. A live session [saves original media](capture.md) at
+the highest available resolution and frame rate. Enabled subscriptions
+resume automatically. Monitor free space while recording.
 
 ## Control the daemon
 
@@ -62,8 +61,14 @@ data: [{"channel":"xqc","enabled":true,"status":"checking","broadcast_id":null,"
 | `live` | The journal is open and the selected media playlist has live segments. |
 | `retrying` | A lookup, storage operation or media check failed. `error` identifies `platform`, `storage` or `media`. |
 
+The optional `capture` object reports verified bytes, fragment counts,
+unresolved time and audio availability. See [capture status](capture.md#capture-status).
+It appears after local recovery, once the session has a media update.
+
 Enabled channels are checked immediately at startup and after enabling.
-Successful checks are followed by a 15-second wait. On failure the
+Successful channel checks are followed by a 15-second wait. A media
+failure can prompt a new lookup after five seconds. The recorder keeps
+polling usable playlists while waiting for fresh URLs. On lookup failure the
 delay starts at 5 seconds, doubles to a maximum of 300 seconds and
 resets after a successful check. `retry_after_seconds` gives the scheduled
 delay for a failed check. A failed lookup keeps any active broadcast ID.

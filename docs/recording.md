@@ -5,7 +5,8 @@ keeps a SQLite journal beside each working recording. Capture, playback
 and chat can use the same timeline even when video arrives out of order.
 [Subscription monitoring](subscriptions.md) opens a journal when Kick
 reports a live broadcast. The standalone discovery probe leaves the
-archive untouched. Saving source fragments is still planned.
+archive untouched. [Source capture](capture.md) writes the selected
+transport streams and their integrity records.
 
 ## Saving and resuming
 
@@ -54,8 +55,18 @@ frame after the gap and only messages that belong to that footage.
 
 `Journal::create` initializes `journal.sqlite3` in a recording directory.
 `Journal::open` requires a matching platform and broadcast ID. The
-[schema](../crates/daemon/src/recording/schema.sql) uses SQLite
-`user_version = 1` and full synchronous writes.
+[original schema](../crates/daemon/src/recording/schema.sql) and
+[source tables](../crates/daemon/src/recording/sources.sql) use SQLite
+`user_version = 2` and full synchronous writes. Opening a matching v1
+journal adds the source tables in one transaction and preserves its
+original clocks, intervals and revision. Unknown versions are refused.
+
+The session holds the recording directory lock while checking stored
+files. `Journal::open` queues these checks. Call `check_next_source`
+between live requests or `reconcile_sources` to finish them together.
+`timeline` and `capture_status` remain unavailable until the checks
+finish. A source-backed interval becomes playable only through verified
+file publication or recovery.
 
 Use stable identifiers for sources and tracks. Technical labels accept
 ASCII letters, digits, hyphens, underscores and periods. Keep request

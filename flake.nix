@@ -5,7 +5,7 @@
   outputs = { nixpkgs, ... }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
-      # Keep headless workspace checks independent of the media and desktop runtimes.
+      # The daemon and its tests run without a desktop session.
       workspaceTools = with pkgs; [
         cargo rustc rustfmt clippy git coreutils pkg-config sqlite
       ];
@@ -23,7 +23,8 @@
       };
 
       devShells.x86_64-linux.ci = pkgs.mkShell {
-        packages = headlessTools;
+        # Generate local MPEG-TS fixtures and inspect fragments with ffprobe.
+        packages = headlessTools ++ [ pkgs.ffmpeg ];
       };
 
       devShells.x86_64-linux.default = pkgs.mkShell {

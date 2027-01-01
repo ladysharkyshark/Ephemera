@@ -1,14 +1,24 @@
-use std::{fs, path::Path};
+mod sources;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-use super::{BroadcastId, FragmentId, Interval, Recording, Recovery, Result, Source, Timeline};
+use super::{
+    AudioTrack, BroadcastId, FragmentId, Interval, Recording, Recovery, Result, Source, Timeline,
+};
+pub use sources::{AudioFragment, SourceFragment};
 
 /// One SQLite database in each recording directory. No media request URLs,
 /// credentials or personal playback state belong here.
 pub struct Journal {
     db: Connection,
     recording: Recording,
+    directory: PathBuf,
+    unchecked: Vec<sources::Entry>,
 }
 
 fn connect(directory: &Path, create: bool) -> Result<Connection> {
@@ -19,10 +29,22 @@ fn connect(directory: &Path, create: bool) -> Result<Connection> {
     }
     let db = Connection::open_with_flags(directory.join("journal.sqlite3"), flags)?;
     db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(db)
 }
 
 impl Journal {
+    fn load(db: Connection, recording: Recording, directory: &Path) -> Result<Self> {
+        let mut journal = Self {
+            db,
+            recording,
+            directory: directory.to_owned(),
+            unchecked: Vec::new(),
+        };
+        journal.prepare_sources()?;
+        Ok(journal)
+    }
+
     /// Immutable identity and time anchors, including after a restart.
     pub fn recording(&self) -> &Recording {
         &self.recording
@@ -38,6 +60,7 @@ impl Journal {
             return Err("recording database already exists".into());
         }
         tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch(include_str!("sources.sql"))?;
         tx.execute(
             "INSERT INTO recording (singleton, platform, broadcast_id, platform_start_utc_us,
                                     capture_start_utc_us) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -49,14 +72,14 @@ impl Journal {
             ],
         )?;
         tx.commit()?;
-        Ok(Self { db, recording })
+        Self::load(db, recording, directory)
     }
 
     /// Reconnecting must preserve both the original start and first capture.
     pub fn open(directory: &Path, expected: &BroadcastId) -> Result<Self> {
-        let db = connect(directory, false)?;
+        let mut db = connect(directory, false)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != 1 {
+        if !matches!(version, 1 | 2) {
             return Err("unsupported recording journal version".into());
         }
         let recording = db.query_row(
@@ -77,22 +100,37 @@ impl Journal {
         if &recording.broadcast != expected {
             return Err("journal belongs to another broadcast".into());
         }
-        Ok(Self { db, recording })
+        if version == 1 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("sources.sql"))?;
+            tx.commit()?;
+        }
+        Self::load(db, recording, directory)
     }
 
     /// Returns false for an identical delivery, even if recovery has since
     /// advanced. A retry cannot overwrite a repair or claim another interval.
     pub fn insert(&mut self, interval: &Interval) -> Result<bool> {
-        validate_interval(&self.recording, interval)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = Self::insert_interval(&tx, &self.recording, interval)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    fn insert_interval(
+        tx: &Connection,
+        recording: &Recording,
+        interval: &Interval,
+    ) -> Result<bool> {
+        validate_interval(recording, interval)?;
         let span = &interval.broadcast_us;
         let fragment = interval
             .fragment
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Intervals are disjoint. Only the last start before our end can
         // overlap us, so the primary key suffices even for late history.
         let previous = tx
@@ -121,7 +159,6 @@ impl Journal {
             "INSERT INTO intervals (start_us, end_us, recovery, fragment) VALUES (?1, ?2, ?3, ?4)",
             params![span.start, span.end, interval.recovery.label(), fragment],
         )?;
-        tx.commit()?;
         Ok(true)
     }
 
@@ -143,7 +180,10 @@ impl Journal {
             return Err("invalid recovery transition".into());
         }
         let changed = self.db.execute(
-            "UPDATE intervals SET recovery = ?1 WHERE fragment_id = ?2 AND recovery = ?3",
+            "UPDATE intervals SET recovery = ?1 WHERE fragment_id = ?2 AND recovery = ?3
+             AND (?1 NOT IN ('verified', 'repaired') OR NOT EXISTS (
+                 SELECT 1 FROM source_files WHERE track = 'video' AND start_us = intervals.start_us
+             ))",
             params![next.label(), serde_json::to_string(id)?, expected.label()],
         )?;
         if changed != 1 {
@@ -164,6 +204,9 @@ impl Journal {
 
     /// Read the revision and all its rows under one SQLite snapshot.
     pub fn timeline(&mut self) -> Result<Timeline> {
+        if self.checking_sources() {
+            return Err("source reconciliation in progress".into());
+        }
         let tx = self.db.transaction()?;
         let (revision, earliest_chat) = tx.query_row(
             "SELECT revision, earliest_chat_utc_us FROM recording WHERE singleton = 1",
@@ -271,7 +314,11 @@ fn validate_interval(recording: &Recording, interval: &Interval) -> Result<()> {
     {
         return Err("invalid video format or time base".into());
     }
-    for (index, track) in fragment.audio.iter().enumerate() {
+    validate_audio(&fragment.audio)
+}
+
+fn validate_audio(tracks: &[AudioTrack]) -> Result<()> {
+    for (index, track) in tracks.iter().enumerate() {
         validate_source(&track.source)?;
         validate_label(&track.id)?;
         validate_label(&track.role)?;
@@ -282,7 +329,7 @@ fn validate_interval(recording: &Recording, interval: &Interval) -> Result<()> {
         if track.channels == 0 || track.sample_rate == 0 {
             return Err("invalid audio format".into());
         }
-        if fragment.audio[..index]
+        if tracks[..index]
             .iter()
             .any(|other| other.source == track.source && other.id == track.id)
         {

@@ -1,5 +1,6 @@
 //! Kick discovery for the daemon and probe. Issued URLs stay inside the daemon.
 
+pub(crate) mod capture;
 mod media;
 
 use std::ffi::{OsStr, OsString};
@@ -28,13 +29,14 @@ pub(super) struct Broadcast {
 impl Broadcast {
     /// Check the selected media window before reporting a usable live
     /// session. The subscription API must never expose either signed URL.
-    pub(super) async fn check_media(&self, client: &Client) -> Result<()> {
+    pub(super) async fn check_media(&self, client: &Client) -> Result<capture::Selection> {
         let source = media::select(client, &self.master).await?;
-        let window = media::window(client, &source).await?;
-        if window.end_list {
-            return Err("media playlist ended".into());
-        }
-        Ok(())
+        let window = media::window(client, &source.playlist).await?;
+        Ok(capture::Selection {
+            client: client.clone(),
+            source,
+            window,
+        })
     }
 
     pub(super) fn renew(&self, next: Option<Self>) -> Result<Self> {
@@ -118,7 +120,7 @@ async fn read(request: RequestBuilder, limit: usize, stage: &str) -> Result<Vec<
     let mut response = request
         .send()
         .await
-        .map_err(|_| format!("{stage} request failed"))?;
+        .map_err(|_| io::Error::other(format!("{stage} request failed")))?;
     if response.status() != 200 {
         return Err(format!("{stage} returned HTTP {}", response.status().as_u16()).into());
     }
@@ -126,7 +128,7 @@ async fn read(request: RequestBuilder, limit: usize, stage: &str) -> Result<Vec<
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| format!("{stage} read failed"))?
+        .map_err(|_| io::Error::other(format!("{stage} read failed")))?
     {
         if chunk.len() > limit - data.len() {
             return Err(format!("{stage} exceeded size limit").into());
@@ -267,7 +269,7 @@ async fn check(cookie: Option<&HeaderValue>, channel: &str, hd: bool) -> Result<
             refreshed = true;
             last_summary.clear();
         }
-        let window = media::window(&client, &source).await?;
+        let window = media::window(&client, &source.playlist).await?;
         let (latest, pending) = media::pending(&window, last_sequence, hd)?;
         for segment in pending {
             let (decoded, summary) = media::sample(&client, &source, segment, hd).await?;

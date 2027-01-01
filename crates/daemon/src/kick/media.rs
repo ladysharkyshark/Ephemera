@@ -10,21 +10,23 @@ use m3u8_rs::{
 };
 use reqwest::{Client, Url};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::{Result, read};
+use super::{Result, capture::Audio, read};
 
 const PLAYLIST_LIMIT: usize = 2 << 20;
 const SEGMENT_LIMIT: usize = 16 << 20;
 
+#[derive(Clone)]
 pub(super) struct Source {
     pub playlist: Url,
     pub height: u64,
     pub width: u64,
     pub frame_rate: f64,
     pub audio_declarations: usize,
+    pub audio: Vec<Audio>,
 }
 
 impl Source {
@@ -37,6 +39,10 @@ impl Source {
 }
 
 fn checked(url: Url) -> Result<Url> {
+    #[cfg(test)]
+    if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some() {
+        return Ok(url);
+    }
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -50,7 +56,7 @@ fn checked(url: Url) -> Result<Url> {
     Ok(url)
 }
 
-fn resolve(base: &Url, path: &str) -> Result<Url> {
+pub(super) fn resolve(base: &Url, path: &str) -> Result<Url> {
     if path.is_empty() {
         return Err("missing media URL".into());
     }
@@ -93,7 +99,7 @@ pub(super) async fn select(client: &Client, url: &Url) -> Result<Source> {
         return Err("expected an HLS master, received a media playlist".into());
     };
     let (selected, resolution) = best(&master)?;
-    let audio = master
+    let audio_declarations = master
         .alternatives
         .iter()
         .filter(|a| a.media_type == AlternativeMediaType::Audio)
@@ -103,13 +109,14 @@ pub(super) async fn select(client: &Client, url: &Url) -> Result<Source> {
         width: resolution.width,
         height: resolution.height,
         frame_rate: selected.frame_rate.unwrap_or_default(),
-        audio_declarations: audio,
+        audio_declarations,
+        audio: Audio::from_master(url, &master, selected),
     })
 }
 
-pub(super) async fn window(client: &Client, source: &Source) -> Result<MediaPlaylist> {
+pub(super) async fn window(client: &Client, playlist: &Url) -> Result<MediaPlaylist> {
     let body = read(
-        client.get(source.playlist.clone()),
+        client.get(playlist.clone()),
         PLAYLIST_LIMIT,
         "media playlist",
     )
@@ -117,7 +124,7 @@ pub(super) async fn window(client: &Client, source: &Source) -> Result<MediaPlay
     let Playlist::MediaPlaylist(playlist) = parse(&body)? else {
         return Err("expected a media playlist".into());
     };
-    if playlist.i_frames_only || playlist.target_duration == 0 {
+    if playlist.i_frames_only || playlist.target_duration == 0 || playlist.segments.is_empty() {
         return Err("no playable media segments".into());
     }
     if playlist
@@ -125,7 +132,7 @@ pub(super) async fn window(client: &Client, source: &Source) -> Result<MediaPlay
         .iter()
         .any(|seg| seg.key.is_some() || seg.map.is_some() || seg.byte_range.is_some())
     {
-        return Err("probe requires standalone unencrypted TS segments".into());
+        return Err("expected standalone unencrypted TS segments".into());
     }
     Ok(playlist)
 }
@@ -164,45 +171,62 @@ pub(super) async fn sample(
     hd: bool,
 ) -> Result<(u32, String)> {
     let url = resolve(&source.playlist, &segment.uri)?;
+    let data = segment_bytes(client, url).await?;
+    let output = probe(&data, true).await?;
+    inspect(&output, source, segment.duration, hd)
+}
+
+pub(super) async fn segment_bytes(client: &Client, url: Url) -> Result<Vec<u8>> {
     let data = read(client.get(url), SEGMENT_LIMIT, "segment").await?;
     let (packets, remainder) = data.as_chunks::<188>();
     if packets.is_empty() || !remainder.is_empty() || packets.iter().any(|packet| packet[0] != 0x47)
     {
         return Err("incomplete or invalid MPEG-TS segment".into());
     }
-    let mut probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-protocol_whitelist",
-            "pipe",
-            "-f",
-            "mpegts",
-            "-count_frames",
-            "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,nb_read_frames,sample_rate,channels",
-            "-of",
-            "json",
-            "pipe:0",
-        ])
+    Ok(data)
+}
+
+pub(super) async fn probe(data: &[u8], decode: bool) -> Result<Vec<u8>> {
+    let mut command = Command::new("ffprobe");
+    command.args(["-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts"]);
+    if decode {
+        command.args(["-count_frames", "-show_entries",
+            "stream=codec_type,codec_name,width,height,avg_frame_rate,nb_read_frames,sample_rate,channels"]);
+    } else {
+        // Demux packets for timing and completeness without decoding every
+        // frame of every channel. The standalone verification probe decodes.
+        command.args(["-show_entries",
+            "packet=stream_index,pts,dts,duration,flags:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,time_base,sample_rate,channels:stream_tags=language"]);
+    }
+    let mut probe = command
+        .args(["-of", "json", "pipe:0"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "could not start ffprobe")?;
     let mut input = probe.stdin.take().unwrap();
-    let output = timeout(Duration::from_secs(15), async {
-        let write = async move { input.write_all(&data).await };
-        let (_, output) = tokio::try_join!(write, probe.wait_with_output())?;
-        Ok::<_, std::io::Error>(output)
+    let mut stdout = probe.stdout.take().unwrap().take(2 << 20);
+    let mut stderr = probe.stderr.take().unwrap().take(4096);
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let status = timeout(Duration::from_secs(15), async {
+        let write = async move { input.write_all(data).await };
+        let (_, _, _, status) = tokio::try_join!(
+            write,
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut errors),
+            probe.wait()
+        )?;
+        Ok::<_, std::io::Error>(status)
     })
     .await
     .map_err(|_| "ffprobe timed out")??;
-    if !output.status.success() {
+    if !status.success() || !errors.is_empty() {
         return Err("ffprobe rejected segment".into());
     }
-    inspect(&output.stdout, source, segment.duration, hd)
+    Ok(output)
 }
 
 fn inspect(bytes: &[u8], source: &Source, duration: f32, hd: bool) -> Result<(u32, String)> {
@@ -356,6 +380,7 @@ slow.m3u8
             height: 1080,
             frame_rate: 60.0,
             audio_declarations: 0,
+            audio: Vec::new(),
         };
         let mut streams = serde_json::json!({"streams":[
             {"codec_type":"video", "width":1920, "height":1080, "avg_frame_rate":"60000/1001", "nb_read_frames":"120"},
@@ -382,6 +407,7 @@ slow.m3u8
             height: 2160,
             frame_rate: 120.0,
             audio_declarations: 0,
+            audio: Vec::new(),
         };
         let streams = br#"{"streams":[{"codec_type":"video","width":3840,"height":2160,
             "avg_frame_rate":"120/1","nb_read_frames":"240"}]}"#;
