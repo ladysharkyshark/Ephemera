@@ -10,6 +10,7 @@ use curiosa_video::{State, Video};
 use ephemera_api::playback::{PlaybackSession, RecordingSummary};
 
 use crate::{
+    chat::{MAX_DELAY_MS, Replay},
     client::Server,
     clock::{self, Position, Target},
     history::Progress,
@@ -26,6 +27,7 @@ pub struct Watch {
     pub row: RecordingSummary,
     pub progress: Progress,
     pub media: Option<Media>,
+    pub chat: Replay,
     pub paused: Option<Instant>,
     pub loading: bool,
     pub refreshing: bool,
@@ -44,10 +46,12 @@ pub struct Watch {
 impl Watch {
     pub fn new(row: RecordingSummary, mut progress: Progress) -> Self {
         progress.preferred = clock::speed(progress.preferred);
+        progress.chat.delay_ms = progress.chat.delay_ms.clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
         Self {
             row,
             progress,
             media: None,
+            chat: Replay::default(),
             paused: None,
             loading: true,
             refreshing: false,
@@ -100,6 +104,7 @@ impl Watch {
             });
         }
         self.failure = None;
+        self.chat.reset();
         self.notice = None;
         self.progress.finished = false;
         self.seek_preview = None;

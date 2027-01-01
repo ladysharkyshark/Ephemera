@@ -122,6 +122,8 @@ pub struct ChatQuery {
     pub start_us: i64,
     pub end_us: i64,
     pub limit: Option<u16>,
+    /// Include up to this many preceding events in the first page's limit.
+    pub before: Option<u16>,
     pub after_us: Option<i64>,
     pub after_sequence: Option<i64>,
     pub through_sequence: Option<i64>,
@@ -132,6 +134,7 @@ impl ChatQuery {
         self.start_us >= 0
             && self.start_us < self.end_us
             && (1..=500).contains(&self.limit.unwrap_or(100))
+            && self.before.unwrap_or(0) < self.limit.unwrap_or(100)
             && match (self.after_us, self.after_sequence, self.through_sequence) {
                 (None, None, None) => true,
                 (Some(time), Some(sequence), Some(through)) => {

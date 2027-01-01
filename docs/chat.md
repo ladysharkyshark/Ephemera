@@ -24,6 +24,11 @@ Host: 127.0.0.1:8787
 - Both offsets are required. Use nonnegative integer microseconds from
   the platform start, with `end_us > start_us`. The default limit is 100
   events. Valid limits are 1 through 500.
+- For seek context, add `before=20` to include the 20 most recent events
+  strictly before `start_us`, or fewer if unavailable. These count toward
+  the first page's limit. Use a value from zero through `limit - 1`.
+  Later pages use the cursor as usual. Gap coverage still refers to the
+  requested time range.
 - The [response](../crates/api/src/chat.rs) contains `broadcast_id`,
   `platform_start_utc_us`, the [timeline revision](recording.md), `entries`,
   `gaps` and `next`. Every page reads one SQLite snapshot.
@@ -56,6 +61,23 @@ A reply preview can refer to a message outside the recording. Both
 message and preview keep each `[emote:id:name]` occurrence with its ID,
 name and half-open UTF-8 byte range in the original text. This stage
 archives references. Emote assets and display policy belong to later work.
+
+## Desktop replay
+
+The [player](desktop.md#chat-replay) asks for up to 64 preceding events
+and ten seconds of upcoming chat, with a total limit of 320 events.
+It centers the next query on the current picture before the page runs
+out. Near live it checks again every second of video for late deliveries.
+The player ignores stale replies after a seek and compares the journal
+revision with its playback session before accepting a page.
+
+The cutoff is the current broadcast position minus the chosen delay.
+Both the original event time and the adjusted time must belong to the
+continuous video interval containing the current picture. A change of
+rendition alone leaves the conversation intact. A jump over missing
+footage starts a new interval. The desktop applies deletions and room
+clears at their recorded times, even when a page already contains
+evidence of a later deletion.
 
 ## Coverage and reconnects
 

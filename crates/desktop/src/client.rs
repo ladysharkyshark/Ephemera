@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use ephemera_api::{
     NewSubscription, Subscription, SubscriptionEdit,
+    chat::{ChatPage, ChatQuery},
     playback::{PlaybackSession, RecordingSummary},
 };
 use iced::{
@@ -97,6 +98,24 @@ impl Server {
 
     pub async fn library(self) -> Reply<Vec<RecordingSummary>> {
         get(self.http.get(self.url(&["recordings"]))).await
+    }
+
+    pub async fn chat(self, broadcast: String, query: ChatQuery) -> Reply<Arc<ChatPage>> {
+        let url = self.url(&["recordings", "kick", &broadcast, "chat"]);
+        let page: ChatPage = get(self.http.get(url).query(&query)).await?;
+        if page.broadcast_id != broadcast
+            || page.entries.len() > usize::from(query.limit.unwrap_or(100))
+            || !page
+                .entries
+                .is_sorted_by_key(|e| (e.broadcast_us, e.sequence))
+            || page
+                .entries
+                .iter()
+                .any(|e| !(0..query.end_us).contains(&e.broadcast_us))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Arc::new(page))
     }
 
     pub async fn edit(self, edit: Edit) -> Reply<()> {

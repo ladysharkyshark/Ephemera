@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use ephemera_api::chat::{ChatCursor, ChatEntry, ChatEvent, ChatGap, ChatPage, ChatQuery};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{BroadcastId, Journal, Result, VERSION, connect, journal_version, reader};
 
@@ -139,6 +139,11 @@ const HISTORY: &str = "SELECT e.sequence, e.broadcast_us, e.platform_utc_us, e.r
        AND e.broadcast_us < ?3 AND e.sequence <= ?4
      ORDER BY e.broadcast_us, e.sequence LIMIT ?5";
 
+// Find the exclusive lower key with a bounded backwards walk on chat_time.
+// Use both columns so tied platform timestamps keep their original order.
+const BEFORE: &str = "SELECT broadcast_us, sequence FROM chat_events
+     WHERE broadcast_us < ?1 ORDER BY broadcast_us DESC, sequence DESC LIMIT 1 OFFSET ?2";
+
 #[test]
 fn range_query_uses_time_and_deletion_indexes_without_sorting() -> Result<()> {
     let db = Connection::open_in_memory()?;
@@ -152,6 +157,10 @@ fn range_query_uses_time_and_deletion_indexes_without_sorting() -> Result<()> {
     assert!(steps.contains("SEARCH e USING INDEX chat_time"), "{steps}");
     assert!(steps.contains("SEARCH d USING INDEX"), "{steps}");
     assert!(!steps.contains("TEMP B-TREE"), "{steps}");
+    let step: String = db.query_row(&format!("EXPLAIN QUERY PLAN {BEFORE}"), [100, 5], |row| {
+        row.get(3)
+    })?;
+    assert!(step.contains("USING COVERING INDEX chat_time"), "{step}");
     Ok(())
 }
 
@@ -202,14 +211,18 @@ pub fn chat_history(
     )?;
     let through = query.through_sequence.unwrap_or(latest).min(latest);
     let limit = query.limit.unwrap_or(100);
+    let from = match (query.after_us, query.after_sequence, query.before) {
+        (Some(time), Some(sequence), _) => (time, sequence),
+        (_, _, Some(count)) if count > 0 => tx
+            .query_row(BEFORE, params![query.start_us, count], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .unwrap_or((0, 0)),
+        _ => (query.start_us, 0),
+    };
     let mut statement = tx.prepare(HISTORY)?;
-    let mut rows = statement.query(params![
-        query.after_us.unwrap_or(query.start_us),
-        query.after_sequence.unwrap_or(0),
-        query.end_us,
-        through,
-        limit + 1,
-    ])?;
+    let mut rows = statement.query(params![from.0, from.1, query.end_us, through, limit + 1])?;
     while let Some(row) = rows.next()? {
         if page.entries.len() == usize::from(limit) {
             let last = page.entries.last().unwrap();

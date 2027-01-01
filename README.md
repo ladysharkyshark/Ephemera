@@ -33,6 +33,8 @@ nix develop --quiet --no-update-lock-file --command cargo run --quiet --locked -
 
 Open **Channels**, enter a Kick channel name or URL and choose **Subscribe**. In **Recordings**, choose **From start**, **Watch live** or **Resume**. The speed control ranges from 1× to 2×. See the [player guide](docs/desktop.md) for keyboard shortcuts, watch history and remote servers.
 
+[Chat replay](docs/desktop.md#chat-replay) opens alongside the video when messages are available. It follows the picture through pauses, seeks and speed changes. Press **C** to show or hide the panel.
+
 ## Development
 
 The default shell includes Codex and the media experiments. Both the default and CI shells include the Wayland player tools, FFmpeg, GStreamer and Python GI. All shells supply SQLite and `pkg-config`. The `chat` shell omits FFmpeg for chat-only checks.

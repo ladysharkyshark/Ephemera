@@ -17,6 +17,8 @@ pub struct Progress {
     pub broadcast_us: i64,
     pub preferred: f64,
     pub finished: bool,
+    #[serde(default)]
+    pub chat: crate::chat::Settings,
 }
 
 impl Default for Progress {
@@ -25,6 +27,7 @@ impl Default for Progress {
             broadcast_us: 0,
             preferred: 1.,
             finished: false,
+            chat: Default::default(),
         }
     }
 }
@@ -106,6 +109,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_watch_history_gets_default_chat_settings() {
+        let saved: Progress =
+            serde_json::from_str(r#"{"broadcast_us":2000000,"preferred":1.5,"finished":false}"#)
+                .unwrap();
+        assert_eq!(saved.chat, Default::default());
+        assert_eq!(saved.preferred, 1.5);
+    }
+
+    #[test]
     fn retries_the_same_progress_after_a_temporary_failure() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let parent = dir.path().join("state");
@@ -136,6 +148,11 @@ mod tests {
             broadcast_us: 37_500_000,
             preferred: 1.37,
             finished: false,
+            chat: crate::chat::Settings {
+                visible: Some(false),
+                delay_ms: -1500,
+                hide_deleted: true,
+            },
         };
         state.save(key, point)?;
         let state = History::load(path.clone())?;
