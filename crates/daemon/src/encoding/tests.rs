@@ -1308,6 +1308,55 @@ async fn encoder_failure_retries_disk_pressure_and_crash_recovery_keep_capture_a
 }
 
 #[test]
+fn cancelling_a_running_job_stops_promptly_and_leaves_it_retryable() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("fixture");
+    fs::create_dir_all(&media_dir).unwrap();
+    let (videos, _) = generate_hls_fixture(&media_dir, 2, false);
+    let archive_root = dir.path().join("archive");
+    fs::create_dir_all(&archive_root).unwrap();
+    let rec_dir = seed_completed_recording(&archive_root, "cancel-rec", "canceller", &videos);
+    let exp = BroadcastId {
+        platform: "kick".into(),
+        id: "cancel-rec".into(),
+    };
+    let plan = inspect_encoding_recording(&rec_dir, &exp, 4 * SEC).unwrap();
+    let NextEncodeJob::Ready(planned) = plan.next.clone() else {
+        panic!("expected ready job");
+    };
+
+    // Cancel between two reads, as `PATCH /encoding {"paused": true}` does.
+    let cancel = super::pipeline::JobCancel::new();
+    let hook_cancel = cancel.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    let (job_dir, job_exp) = (rec_dir.clone(), exp.clone());
+    std::thread::spawn(move || {
+        let outcome = super::pipeline::execute_job(
+            &job_dir,
+            &job_exp,
+            &planned,
+            ArchivalProfile::Fast,
+            1,
+            0,
+            Path::new("ffmpeg"),
+            cancel,
+            Some(Arc::new(move |_| hook_cancel.cancel())),
+        );
+        let _ = done.send(outcome);
+    });
+    let outcome = finished
+        .recv_timeout(Duration::from_secs(15))
+        .expect("a cancelled job must not keep retrying its read");
+    assert!(matches!(outcome, super::pipeline::JobOutcome::Cancelled));
+    assert_eq!(
+        inspect_encoding_recording(&rec_dir, &exp, 4 * SEC)
+            .unwrap()
+            .next,
+        plan.next
+    );
+}
+
+#[test]
 fn mid_recording_profile_switch_preserves_av1_codec_private_compatibility() {
     let dir = tempdir().unwrap();
     let media_dir = dir.path().join("fixture");

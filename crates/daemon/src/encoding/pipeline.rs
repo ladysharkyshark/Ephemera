@@ -134,20 +134,15 @@ struct BackpressureReader<R> {
 }
 
 impl<R: Read> Read for BackpressureReader<R> {
+    // Cancellation must not report `Interrupted`, which readers retry forever.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "encode job cancelled",
-            ));
+            return Err(io::Error::other("encode job cancelled"));
         }
         let cap = buf.len().min(PIPE_CHUNK_BYTES);
         let n = self.inner.read(&mut buf[..cap])?;
         if self.cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "encode job cancelled",
-            ));
+            return Err(io::Error::other("encode job cancelled"));
         }
         if n > 0
             && let Some(hook) = &self.hook
