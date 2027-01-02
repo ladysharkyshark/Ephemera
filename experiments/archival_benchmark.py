@@ -420,6 +420,43 @@ def find_system_font() -> str | None:
     return None
 
 
+def validate_clip_label(label: str) -> str:
+    """Validate an explicit --input clip label so it cannot carry path components."""
+    cleaned = label.strip()
+    separators = {"/", "\\", "\x00"}
+    if os.sep:
+        separators.add(os.sep)
+    if os.altsep:
+        separators.add(os.altsep)
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or any(sep in cleaned for sep in separators)
+        or Path(cleaned).is_absolute()
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(
+            f"Clip label must be a non-empty plain name without path components, got {label!r}"
+        )
+    return cleaned
+
+
+def safe_artifact_stem(label: str) -> str:
+    """Derive a collision-resistant single-component filename stem from any label."""
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", label).strip("_")[:48] or "clip"
+    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}-{digest}"
+
+
+def artifact_path(directory: Path, stem: str, suffix: str = ".mkv") -> Path:
+    """Build a file path guaranteed to stay directly inside `directory`."""
+    base = directory.resolve()
+    candidate = (base / f"{stem}{suffix}").resolve()
+    if candidate.parent != base:
+        raise ValueError(f"Refusing artifact path outside {base}: {candidate}")
+    return directory / f"{stem}{suffix}"
+
+
 def _cache_sidecar(path: Path) -> Path:
     return path.with_name(f"{path.name}.cache.json")
 
@@ -933,7 +970,11 @@ def benchmark_single(
     vmaf_subsample: int,
     keep_outputs: bool,
 ) -> dict[str, object]:
-    out_path = out_dir / f"{clip_name}__{profile.name}.mkv"
+    out_path = artifact_path(
+        out_dir,
+        f"{safe_artifact_stem(clip_name)}__{safe_artifact_stem(profile.name)}",
+        ".mkv",
+    )
     cmd = build_encode_cmd(
         ffmpeg, profile, src_path, out_path, float(src_info["fps"]), threads=threads
     )
@@ -1115,7 +1156,11 @@ def benchmark_concurrent(
     del ffprobe  # reserved for callers passing consistent tool handles
     selected = [clip_items[i % len(clip_items)] for i in range(workers)]
     out_paths = [
-        out_dir / f"conc{workers}_w{i}_{name}__{profile.name}.mkv"
+        artifact_path(
+            out_dir,
+            f"conc{workers}_w{i}_{safe_artifact_stem(name)}__{safe_artifact_stem(profile.name)}",
+            ".mkv",
+        )
         for i, (name, _, _) in enumerate(selected)
     ]
     cmds = [
@@ -1620,6 +1665,77 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
             )
         print("self-test cross-container-timebase-quality: PASS")
 
+        # 5. Clip labels must never escape work_dir or overwrite files outside it
+        outside_dir = root / "outside"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        sentinel = outside_dir / "unrelated.mkv"
+        sentinel.write_bytes(b"DO_NOT_OVERWRITE")
+        evil_work = root / "evil_work"
+        for bad_label in (
+            str(sentinel.with_suffix("")),
+            "../outside/unrelated",
+            "sub/dir",
+            "..",
+            "",
+        ):
+            try:
+                main(
+                    [
+                        "--ffmpeg",
+                        ffmpeg,
+                        "--ffprobe",
+                        ffprobe,
+                        "--work-dir",
+                        str(evil_work),
+                        "--input",
+                        f"{bad_label}={mp4_ref}",
+                        "--profiles",
+                        "x265-veryfast-crf28",
+                    ]
+                )
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(
+                    f"Expected unsafe --input label {bad_label!r} to be rejected"
+                )
+            assert sentinel.read_bytes() == b"DO_NOT_OVERWRITE", (
+                f"Unsafe --input label {bad_label!r} overwrote {sentinel}"
+            )
+        # Programmatic artifact paths also confine arbitrary display labels inside out_dir
+        # and prevent collisions across labels that sanitize to the same slug.
+        stem_a = safe_artifact_stem("clip:a")
+        stem_b = safe_artifact_stem("clip_a")
+        assert stem_a != stem_b
+        safe_out_dir = evil_work / "encoded"
+        safe_out_dir.mkdir(parents=True, exist_ok=True)
+        escaped_cand = artifact_path(
+            safe_out_dir,
+            safe_artifact_stem(str(sentinel.with_suffix(""))),
+            ".mkv",
+        )
+        assert escaped_cand.resolve().parent == safe_out_dir.resolve()
+        # Direct benchmark_single call with an absolute label never touches outside files
+        mp4_info = probe_media(ffprobe, mp4_ref)
+        direct_res = benchmark_single(
+            ffmpeg,
+            ffprobe,
+            DEFAULT_PROFILES["x265-veryfast-crf28"],
+            str(sentinel.with_suffix("")),
+            mp4_ref,
+            mp4_info,
+            safe_out_dir,
+            threads=None,
+            has_xpsnr=False,
+            run_vmaf=False,
+            vmaf_subsample=1,
+            keep_outputs=True,
+        )
+        assert direct_res["clip"] == str(sentinel.with_suffix(""))
+        assert sentinel.read_bytes() == b"DO_NOT_OVERWRITE"
+        assert len(list(safe_out_dir.glob("*.mkv"))) == 1
+        print("self-test clip-label-path-safety: PASS")
+
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
@@ -1713,8 +1829,12 @@ def main(argv: list[str] | None = None) -> int:
         for spec in args.input:
             if "=" not in spec:
                 raise SystemExit(f"--input must be name=path, got {spec!r}")
-            name, path_str = spec.split("=", 1)
-            raw_clips[name.strip()] = Path(path_str.strip())
+            raw_name, path_str = spec.split("=", 1)
+            try:
+                name = validate_clip_label(raw_name)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            raw_clips[name] = Path(path_str.strip())
 
         if not raw_clips:
             raise SystemExit("Provide --input name=path, --generate-synthetic, or --smoke")
@@ -1726,7 +1846,8 @@ def main(argv: list[str] | None = None) -> int:
 
         clip_items: list[tuple[str, Path, dict[str, object]]] = []
         for name, raw_path in raw_clips.items():
-            norm_path = normalize_input_mkv(ffmpeg, raw_path, norm_dir / f"{name}.mkv")
+            norm_dst = artifact_path(norm_dir, safe_artifact_stem(name), ".mkv")
+            norm_path = normalize_input_mkv(ffmpeg, raw_path, norm_dst)
             info = probe_media(ffprobe, norm_path)
             report["clips"][name] = info
             clip_items.append((name, norm_path, info))
