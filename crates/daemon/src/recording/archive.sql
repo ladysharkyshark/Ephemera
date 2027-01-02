@@ -56,3 +56,11 @@ CREATE TABLE archive_header_journal (
     tail_offset INTEGER NOT NULL CHECK (tail_offset >= 0),
     final_bytes INTEGER NOT NULL CHECK (final_bytes >= tail_offset)
 ) STRICT;
+
+-- Ownership intent persisted BEFORE creating a new MKV file so a crash prior
+-- to the first job commit can safely recover our own file while still refusing
+-- pre-existing unrelated files.
+CREATE TABLE archive_intents (
+    stream TEXT PRIMARY KEY,
+    file_name TEXT NOT NULL UNIQUE
+) STRICT;

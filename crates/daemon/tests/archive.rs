@@ -1986,3 +1986,701 @@ fn journal_upsert_rejects_finalized_or_mismatched_stream_without_inserting_jobs(
     assert_eq!(journal.archive_cues("main")?.len(), 1);
     Ok(())
 }
+
+fn video_track_entry(track_number: u64, default_duration_ns: Option<u64>) -> Result<Vec<u8>> {
+    let mut vinfo = uint_element(id::PIXEL_WIDTH, 160)?;
+    vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96)?);
+    let mut entry = uint_element(id::TRACK_NUMBER, track_number)?;
+    entry.extend(uint_element(id::TRACK_UID, track_number)?);
+    entry.extend(uint_element(id::TRACK_TYPE, 1)?);
+    entry.extend(element_bytes(id::CODEC_ID, b"V_AV1")?);
+    if let Some(dur) = default_duration_ns {
+        entry.extend(uint_element(id::DEFAULT_DURATION, dur)?);
+    }
+    entry.extend(element_bytes(id::VIDEO, &vinfo)?);
+    element_bytes(id::TRACK_ENTRY, &entry)
+}
+
+fn build_synthetic_block_groups_mkv(
+    tracks_body: &[u8],
+    cluster_ts: u64,
+    // (track_number, rel_ts, is_keyframe, block_duration)
+    blocks: &[(u64, i16, bool, Option<u64>)],
+) -> Result<Vec<u8>> {
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+    let mut out = element_bytes(id::EBML, &ebml_body)?;
+    out.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    out.extend(ephemerad::archive::cluster::encode_info(
+        1_000_000, None, None, None,
+    )?);
+    out.extend(element_bytes(id::TRACKS, tracks_body)?);
+    let mut cbody = uint_element(id::TIMESTAMP, cluster_ts)?;
+    for &(track, rel, is_keyframe, block_dur) in blocks {
+        let mut b = Vec::new();
+        ebml::push_vint(&mut b, track)?;
+        b.extend_from_slice(&rel.to_be_bytes());
+        b.push(0x00);
+        b.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut gbody = element_bytes(id::BLOCK, &b)?;
+        if let Some(dur) = block_dur {
+            gbody.extend(uint_element(id::BLOCK_DURATION, dur)?);
+        }
+        if !is_keyframe {
+            gbody.extend(element_bytes(id::REFERENCE_BLOCK, &[0xD8])?);
+        }
+        cbody.extend(element_bytes(id::BLOCK_GROUP, &gbody)?);
+    }
+    out.extend(element_bytes(id::CLUSTER, &cbody)?);
+    Ok(out)
+}
+
+#[test]
+fn pre_checkpoint_crash_recovers_main_and_companion_via_intent() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+
+    // 1. Simulate crash after create_new + partial writes BEFORE job 0 commits.
+    let writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    assert_eq!(
+        journal.archive_intent("main")?.as_deref(),
+        Some("archive.mkv")
+    );
+    let main_path = writer.path().to_path_buf();
+    drop(writer);
+    fs::write(&main_path, b"partial-uncommitted-pre-checkpoint-bytes")?;
+
+    // Unreconciled intent must also prevent retention from treating the recording as clean.
+    ephemerad::recording::finish_recording(&rec_dir, &test_recording().broadcast, START_UTC + 10)?;
+    assert!(
+        ephemerad::recording::owned_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 10
+        )
+        .is_err()
+    );
+
+    // Reopening main recovers our owned intent file cleanly, truncates it, and commits Job 0.
+    let mut writer = ArchiveWriter::open(
+        &mut journal,
+        ArchiveConfig {
+            late_track_policy: LateTrackPolicy::IsolateCompanion,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    assert_eq!(fs::metadata(&main_path)?.len(), 0);
+    let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(journal.archive_intent("main")?, None);
+
+    // 2. Simulate crash after companion intent + file creation before first companion commit.
+    let comp_stream = "companion-video-2-und";
+    let comp_file = "companion-video-2-und.mkv";
+    journal.record_archive_intent(comp_stream, comp_file)?;
+    fs::write(rec_dir.join(comp_file), b"crashed-companion-pre-checkpoint")?;
+
+    let mut tracks_v1_v2 = tracks_v1.clone();
+    tracks_v1_v2.extend(video_track_entry(2, Some(40_000_000))?);
+    let job1 = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+    )?;
+    let out1 = writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job1),
+        &JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(out1.companion_commits.len(), 1);
+    assert_eq!(journal.archive_intent(comp_stream)?, None);
+    verify_mkv_file(&mut File::open(rec_dir.join(comp_file))?)?;
+    Ok(())
+}
+
+#[test]
+fn exclusive_stream_lock_prevents_concurrent_writers() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+
+    let mut writer1 = ArchiveWriter::open(
+        &mut journal,
+        ArchiveConfig {
+            late_track_policy: LateTrackPolicy::IsolateCompanion,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer1.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let committed_bytes = fs::read(writer1.path())?;
+
+    // A second writer opening the same stream while writer1 is alive must fail with StreamLocked.
+    let err = ArchiveWriter::open(&mut journal, ArchiveConfig::default())
+        .err()
+        .expect("concurrent writer on main must be blocked");
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::StreamLocked(_))
+    ));
+    assert_eq!(fs::read(writer1.path())?, committed_bytes);
+
+    // While writer1 holds a staged companion, another writer cannot open that companion either.
+    let mut tracks_v1_v2 = tracks_v1.clone();
+    tracks_v1_v2.extend(video_track_entry(2, Some(40_000_000))?);
+    let job1 = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+    )?;
+    let staged = writer1.stage_job_from_reader(
+        &mut journal,
+        Cursor::new(job1),
+        &JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let comp_lock_err = ArchiveWriter::open_stream(
+        &mut journal,
+        "companion-video-2-und",
+        "companion-video-2-und.mkv",
+        ArchiveConfig::default(),
+    )
+    .err()
+    .expect("concurrent writer on staged companion must be blocked");
+    assert!(matches!(
+        comp_lock_err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::StreamLocked(_))
+    ));
+
+    writer1.commit_staged(&mut journal, staged)?;
+    // Once committed, writer1 releases the companion lock so companion can be opened cleanly.
+    let comp_writer = ArchiveWriter::open_stream(
+        &mut journal,
+        "companion-video-2-und",
+        "companion-video-2-und.mkv",
+        ArchiveConfig::default(),
+    )?;
+    assert!(comp_writer.committed_bytes() > 0);
+    drop(comp_writer);
+    drop(writer1);
+
+    // Once writer1 drops, main can be reopened cleanly.
+    let writer2 = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    assert!(writer2.committed_bytes() > 0);
+    Ok(())
+}
+
+#[test]
+fn companion_rollback_stays_armed_when_later_companion_fails() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+
+    let mut writer = ArchiveWriter::open(
+        &mut journal,
+        ArchiveConfig {
+            late_track_policy: LateTrackPolicy::IsolateCompanion,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let main_len = writer.committed_bytes();
+
+    // Job 1 (160 ms = 4 frames) introduces TWO late companions:
+    // - Track 2 (companion 1): valid 4-frame coverage (synced & moved into staged_companions first!)
+    // - Track 3 (companion 2): only 1 frame (fails coverage AFTER companion 1 synced!)
+    let mut tracks_3 = tracks_v1.clone();
+    tracks_3.extend(video_track_entry(2, Some(40_000_000))?);
+    tracks_3.extend(video_track_entry(3, Some(40_000_000))?);
+    let bad_job1 = build_synthetic_mkv(
+        &tracks_3,
+        0,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x80),
+            (3, 0, 0x80),
+            (1, 40, 0x00),
+            (2, 40, 0x00),
+            (1, 80, 0x00),
+            (2, 80, 0x00),
+            (1, 120, 0x00),
+            (2, 120, 0x00),
+            // Track 3 missing frames 1..3 -> fails coverage after Track 2 staged!
+        ],
+    )?;
+    let err = writer
+        .commit_job_from_reader(
+            &mut journal,
+            Cursor::new(bad_job1),
+            &JobSpec {
+                source_span_us: 80_000..240_000,
+                source_fragments: vec!["seg-1-bad".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::IncompleteCoverage(_))
+    ));
+    // Main AND companion 1 must BOTH be rolled back cleanly (companion 1 truncated to 0).
+    assert_eq!(fs::metadata(writer.path())?.len(), main_len);
+    assert_eq!(
+        fs::metadata(rec_dir.join("companion-video-2-und.mkv"))?.len(),
+        0
+    );
+    assert!(journal.archive_stream("companion-video-2-und")?.is_none());
+
+    // Retrying with complete coverage for both companions must succeed cleanly!
+    let good_job1 = build_synthetic_mkv(
+        &tracks_3,
+        0,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x80),
+            (3, 0, 0x80),
+            (1, 40, 0x00),
+            (2, 40, 0x00),
+            (3, 40, 0x00),
+            (1, 80, 0x00),
+            (2, 80, 0x00),
+            (3, 80, 0x00),
+            (1, 120, 0x00),
+            (2, 120, 0x00),
+            (3, 120, 0x00),
+        ],
+    )?;
+    let out = writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(good_job1),
+        &JobSpec {
+            source_span_us: 80_000..240_000,
+            source_fragments: vec!["seg-1-good".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(out.companion_commits.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn interior_audio_gap_within_job_is_rejected() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    let (adts, bounds) = make_aac_adts(440, 1, 2)?;
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    // Obtain a real AV1+AAC Tracks header from FFmpeg.
+    let m0 = work_dir.join("a0.m4a");
+    wrap_adts_to_m4a(&adts[bounds[1]..bounds[46]], &m0)?;
+    let sample_mkv = ffmpeg_svtav1_job_cmd(0, 24, 2, &[(&m0, 0.0, Some("eng"))], &[]).output()?;
+    assert!(sample_mkv.status.success());
+    let mut reader =
+        ebml::EbmlStreamReader::new(Cursor::new(&sample_mkv.stdout), 1 << 20, 16 << 20);
+    let _ = reader.read_ebml_and_segment()?;
+    let mut buf = Vec::new();
+    let mut tracks_body = Vec::new();
+    let mut audio_blocks = Vec::new();
+    while let Some(elem) = reader.next_segment_child(&mut buf)? {
+        match elem {
+            ebml::SegmentElement::Tracks => tracks_body = buf.clone(),
+            ebml::SegmentElement::Cluster => {
+                let (_, blocks) = ephemerad::archive::cluster::parse_cluster(&buf)?;
+                for b in blocks {
+                    if b.track_number == 2 {
+                        audio_blocks.push(b);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(audio_blocks.len(), 45);
+
+    // Build a 960 ms job with all 24 video frames, plus ONLY the first 10 and last 10
+    // AAC packets (leaving a ~533 ms interior audio hole while still ending at 960 ms!).
+    let mut synthetic_blocks: Vec<(u64, i16, u8)> = (0..24)
+        .map(|i| (1u64, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+        .collect();
+    for b in audio_blocks
+        .iter()
+        .take(10)
+        .chain(audio_blocks.iter().skip(35))
+    {
+        synthetic_blocks.push((2, b.local_pts_ticks as i16, 0x80));
+    }
+    let bad_stream = build_synthetic_mkv(&tracks_body, 0, &synthetic_blocks)?;
+
+    for allow_gap_before in [false, true] {
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(bad_stream.clone()),
+                &JobSpec {
+                    source_span_us: 0..960_000,
+                    source_fragments: vec!["interior-audio-gap".into()],
+                    allow_gap_before,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::AudioContinuity(_))
+        ));
+    }
+    assert_eq!(writer.committed_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn video_interior_coverage_checks_cfr_and_vfr_tracks() -> Result<()> {
+    let dir = tempdir()?;
+
+    // 1. CFR track (DefaultDuration = 40 ms): start + end frame spanning 2 minutes (missing interior).
+    {
+        let rec_dir = dir.path().join("cfr-sparse");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let tracks = video_track_entry(1, Some(40_000_000))?;
+        let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+        let mut stream = element_bytes(id::EBML, &ebml_body)?;
+        stream.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+        stream.extend(ephemerad::archive::cluster::encode_info(
+            1_000_000, None, None, None,
+        )?);
+        stream.extend(element_bytes(id::TRACKS, &tracks)?);
+        for (ts, flags) in [(0u64, 0x80u8), (119_960u64, 0x00u8)] {
+            let mut cbody = uint_element(id::TIMESTAMP, ts)?;
+            let mut b = vec![0x81, 0, 0, flags, 0xAA, 0xBB];
+            b.push(0xCC);
+            cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b)?);
+            stream.extend(element_bytes(id::CLUSTER, &cbody)?);
+        }
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..120_000_000,
+                    source_fragments: vec!["two-frames-2min".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+
+    // 2. CFR track missing a single interior frame (80 ms gap inside 960 ms job).
+    {
+        let rec_dir = dir.path().join("cfr-one-missing");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let tracks = video_track_entry(1, Some(40_000_000))?;
+        let blocks: Vec<(u64, i16, u8)> = (0..24)
+            .filter(|&i| i != 12) // drop frame 12 at 480 ms -> 80 ms interior gap!
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        let stream = build_synthetic_mkv(&tracks, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..960_000,
+                    source_fragments: vec!["missing-frame-12".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+
+    // 3. VFR track (no DefaultDuration) with explicit BlockDuration leaving a 400 ms hole -> rejected.
+    //    Then VFR track with B-frame decode reordering continuously covering 960 ms -> accepted!
+    {
+        let rec_dir = dir.path().join("vfr");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let vfr_tracks = video_track_entry(1, None)?;
+
+        let vfr_hole = build_synthetic_block_groups_mkv(
+            &vfr_tracks,
+            0,
+            &[(1, 0, true, Some(200)), (1, 600, false, Some(360))],
+        )?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(vfr_hole),
+                &JobSpec {
+                    source_span_us: 0..960_000,
+                    source_fragments: vec!["vfr-hole".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+
+        // Decode order reordered (0, 600, 300), presentation order continuous: [0..300), [300..600), [600..960).
+        let vfr_good = build_synthetic_block_groups_mkv(
+            &vfr_tracks,
+            0,
+            &[
+                (1, 0, true, Some(300)),
+                (1, 600, false, Some(360)),
+                (1, 300, false, Some(300)),
+            ],
+        )?;
+        let out = writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(vfr_good),
+            &JobSpec {
+                source_span_us: 0..960_000,
+                source_fragments: vec!["vfr-good".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        assert_eq!(out.cluster_count, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_entries_synced_on_new_main_and_companion_commits() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+    let mut tracks_v1_v2 = tracks_v1.clone();
+    tracks_v1_v2.extend(video_track_entry(2, Some(40_000_000))?);
+
+    let mut writer = ArchiveWriter::open(
+        &mut journal,
+        ArchiveConfig {
+            late_track_policy: LateTrackPolicy::IsolateCompanion,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    assert_eq!(writer.dir_sync_count(), 0);
+
+    // Job 0 creates archive.mkv -> must sync directory before commit.
+    let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(writer.dir_sync_count(), 1);
+
+    // Job 1 appends to existing archive.mkv -> no new directory entry, count stays 1.
+    let job1 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job1),
+        &JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(writer.dir_sync_count(), 1);
+
+    // Job 2 creates a brand-new companion MKV -> must sync directory before commit!
+    let job2 = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+    )?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job2),
+        &JobSpec {
+            source_span_us: 160_000..240_000,
+            source_fragments: vec!["seg-2".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(writer.dir_sync_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn companion_video_enforces_independent_start_and_coverage() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+    let mut tracks_v1_v2 = tracks_v1.clone();
+    tracks_v1_v2.extend(video_track_entry(2, Some(40_000_000))?);
+
+    let mut writer = ArchiveWriter::open(
+        &mut journal,
+        ArchiveConfig {
+            late_track_policy: LateTrackPolicy::IsolateCompanion,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let main_len = writer.committed_bytes();
+    let spec1 = JobSpec {
+        source_span_us: 80_000..240_000, // 160 ms = 4 frames @ 40 ms
+        source_fragments: vec!["seg-1".into()],
+        allow_gap_before: false,
+    };
+
+    // 1. Companion video starts with a non-keyframe -> NotIndependentStart.
+    let non_kf = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x00), // dependent P-frame!
+            (1, 40, 0x00),
+            (2, 40, 0x00),
+            (1, 80, 0x00),
+            (2, 80, 0x00),
+            (1, 120, 0x00),
+            (2, 120, 0x00),
+        ],
+    )?;
+    let err = writer
+        .commit_job_from_reader(&mut journal, Cursor::new(non_kf), &spec1)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::NotIndependentStart(_))
+    ));
+    assert_eq!(fs::metadata(writer.path())?.len(), main_len);
+
+    // 2. Companion video has open-GOP frame presenting before its keyframe -> NotIndependentStart.
+    let open_gop = build_synthetic_mkv(
+        &tracks_v1_v2,
+        100,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x80),
+            (2, -40, 0x00), // presents before keyframe!
+            (1, 40, 0x00),
+            (1, 80, 0x00),
+            (1, 120, 0x00),
+        ],
+    )?;
+    let err = writer
+        .commit_job_from_reader(&mut journal, Cursor::new(open_gop), &spec1)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::NotIndependentStart(_))
+    ));
+
+    // 3. Companion video has incomplete coverage (only 1 keyframe for 160 ms) -> IncompleteCoverage.
+    let short_comp = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x80),
+            (1, 40, 0x00),
+            (1, 80, 0x00),
+            (1, 120, 0x00),
+        ],
+    )?;
+    let err = writer
+        .commit_job_from_reader(&mut journal, Cursor::new(short_comp), &spec1)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::IncompleteCoverage(_))
+    ));
+    assert_eq!(fs::metadata(writer.path())?.len(), main_len);
+
+    // 4. Valid independent companion video with full 4-frame coverage commits cleanly!
+    let valid_comp = build_synthetic_mkv(
+        &tracks_v1_v2,
+        0,
+        &[
+            (1, 0, 0x80),
+            (2, 0, 0x80),
+            (1, 40, 0x00),
+            (2, 40, 0x00),
+            (1, 80, 0x00),
+            (2, 80, 0x00),
+            (1, 120, 0x00),
+            (2, 120, 0x00),
+        ],
+    )?;
+    let out = writer.commit_job_from_reader(&mut journal, Cursor::new(valid_comp), &spec1)?;
+    assert_eq!(out.companion_commits.len(), 1);
+    assert_eq!(out.companion_commits[0].cues_recorded, 1);
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    let mut comp_w = ArchiveWriter::open_stream(
+        &mut journal,
+        &out.companion_commits[0].stream,
+        &out.companion_commits[0].file_name,
+        ArchiveConfig::default(),
+    )?;
+    comp_w.finalize(&mut journal, &FinalizeOptions::default())?;
+    verify_mkv_file(&mut File::open(comp_w.path())?)?;
+    Ok(())
+}

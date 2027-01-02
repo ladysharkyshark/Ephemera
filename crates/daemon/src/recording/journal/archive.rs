@@ -234,6 +234,90 @@ impl Journal {
             .optional()?)
     }
 
+    pub fn archive_intent(&self, stream: &str) -> Result<Option<String>> {
+        validate_label(stream)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT file_name FROM archive_intents WHERE stream = ?1",
+                [stream],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn archive_intent_by_file(&self, file_name: &str) -> Result<Option<String>> {
+        validate_archive_file_name(file_name)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT stream FROM archive_intents WHERE file_name = ?1",
+                [file_name],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist ownership intent BEFORE creating a brand-new MKV file on disk.
+    /// Rejects conflicting stream/file ownership in the same immediate transaction.
+    pub fn record_archive_intent(&mut self, stream: &str, file_name: &str) -> Result<()> {
+        validate_label(stream)?;
+        validate_archive_file_name(file_name)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(owner) = tx
+            .query_row(
+                "SELECT stream FROM archive_streams WHERE file_name = ?1",
+                [file_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            && owner != stream
+        {
+            return Err("archive file is already owned by another stream".into());
+        }
+        if let Some(existing_file) = tx
+            .query_row(
+                "SELECT file_name FROM archive_intents WHERE stream = ?1",
+                [stream],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if existing_file != file_name {
+                return Err("archive stream already has an intent for another file".into());
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        if let Some(owner) = tx
+            .query_row(
+                "SELECT stream FROM archive_intents WHERE file_name = ?1",
+                [file_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            && owner != stream
+        {
+            return Err("archive file intent is already owned by another stream".into());
+        }
+        tx.execute(
+            "INSERT INTO archive_intents (stream, file_name) VALUES (?1, ?2)",
+            params![stream, file_name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a pending ownership intent after cleanly aborting an uncommitted creation.
+    pub fn clear_archive_intent(&mut self, stream: &str) -> Result<()> {
+        validate_label(stream)?;
+        self.db
+            .execute("DELETE FROM archive_intents WHERE stream = ?1", [stream])?;
+        Ok(())
+    }
+
     pub fn archive_streams(&self) -> Result<Vec<ArchiveStreamState>> {
         query_streams(&self.db)
     }
@@ -342,6 +426,10 @@ impl Journal {
             if changed != 1 {
                 return Err("archive stream finalized or checkpoint mismatch".into());
             }
+            tx.execute(
+                "DELETE FROM archive_intents WHERE stream = ?1 AND file_name = ?2",
+                params![stream.stream, stream.file_name],
+            )?;
             let fragments_json = serde_json::to_string(&job.source_fragments)?;
             tx.execute(
                 "INSERT INTO archive_jobs (

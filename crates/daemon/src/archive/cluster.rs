@@ -520,7 +520,8 @@ impl AudioTrackContinuity {
             return Ok(AudioDecision::Keep(snapped_ticks));
         }
 
-        // Within-job monotonic check.
+        // Within-job monotonic and interior continuity check: never silently
+        // hide missing or overlapping audio samples inside a job.
         if archive_pts_ticks < last_pts {
             return Err(format!(
                 "non-monotonic audio timestamp on track {} ({} < {})",
@@ -529,24 +530,37 @@ impl AudioTrackContinuity {
             .into());
         }
 
-        // Keep exact sample-based PTS progression when within rounding tolerance,
-        // avoiding ±1 ms jitter after unaligned video cuts.
-        let output_ticks = if let (Some(base_ns), Some(expected_ns), Some(samples)) =
-            (self.base_pts_ns, self.expected_next_ns, frame_samples)
-        {
-            if (block_ns - expected_ns).abs() <= tolerance_ns {
-                let snapped = round_div_i128(i128::from(expected_ns), i128::from(scale));
+        let output_ticks = if let Some(expected_ns) = self.expected_next_ns {
+            if block_ns > expected_ns + tolerance_ns {
+                return Err(format!(
+                    "audio track {} missing interior samples \
+                     (expected {} ns, got {} ns, gap {} ms)",
+                    self.track_number,
+                    expected_ns,
+                    block_ns,
+                    (block_ns - expected_ns) / 1_000_000
+                )
+                .into());
+            }
+            if block_ns < expected_ns - tolerance_ns {
+                return Err(format!(
+                    "audio track {} overlapping interior samples \
+                     (expected {} ns, got {} ns)",
+                    self.track_number, expected_ns, block_ns
+                )
+                .into());
+            }
+            let snapped = round_div_i128(i128::from(expected_ns), i128::from(scale));
+            if let (Some(base_ns), Some(samples)) = (self.base_pts_ns, frame_samples) {
                 self.samples_committed = self.samples_committed.saturating_add(samples);
                 self.expected_next_ns =
                     Some(base_ns + samples_to_ns(self.samples_committed, self.sample_rate));
-                snapped
+            } else if let Some(dur) = frame_dur_ns {
+                self.expected_next_ns = Some(expected_ns + dur);
             } else {
-                // Interior jump (e.g., variable-rate stream or discontinuous source): preserve exact rebased timestamp.
-                self.base_pts_ns = Some(block_ns);
-                self.samples_committed = samples;
-                self.expected_next_ns = Some(block_ns + samples_to_ns(samples, self.sample_rate));
-                archive_pts_ticks
+                self.expected_next_ns = None;
             }
+            snapped
         } else {
             self.expected_next_ns = frame_dur_ns.map(|d| block_ns + d);
             archive_pts_ticks

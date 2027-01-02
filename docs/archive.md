@@ -44,26 +44,36 @@ buffer.
 
 Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
 
-1. `stage_job_from_reader` allows at most one active staged job per writer,
-   validates tracks, media coverage across the requested `source_span_us`
-   for video and every declared audio track, and block continuity, appends
-   Clusters to the `.mkv` (and any isolated companions), and calls
-   `sync_all()` on the media files.
-2. `commit_job_from_command` waits for FFmpeg to exit cleanly (`0`) while
+1. Before creating a new main or companion `.mkv`, `ArchiveWriter` persists
+   an ownership intent in `archive_intents`, creates the file exclusively
+   (`create_new`), acquires an exclusive OS file lock for the writer's
+   lifetime, and syncs the containing directory. Unrelated pre-existing
+   files are rejected without truncation, while our own pre-checkpoint
+   files recover cleanly on restart.
+2. `stage_job_from_reader` allows at most one active staged job per writer,
+   validates tracks, full interior and boundary coverage for constant- and
+   variable-rate video (main and companion) and every declared audio track
+   (rejecting missing interior intervals as well as cut gaps), appends
+   Clusters while holding armed companion rollback guards and exclusive
+   locks, calls `sync_all()` on every written media file, and syncs the
+   containing directory before allowing any newly created file's first
+   checkpoint to commit.
+3. `commit_job_from_command` waits for FFmpeg to exit cleanly (`0`) while
    draining stderr concurrently so verbose encoder banners (such as SVT-AV1)
    cannot deadlock the pipe.
-3. `commit_staged` verifies the staged handle matches the writer and
-   checkpoint, then atomically updates `archive_streams` (requiring exact
-   checkpoint agreement and `finalized = 0`), `archive_jobs`, and
-   `archive_cues` in `journal.sqlite3` (`user_version = 6`,
-   `synchronous = FULL`).
-4. On any validation failure, non-zero FFmpeg exit, or restart after an
+4. `commit_staged` verifies the staged handle matches the writer and
+   checkpoint, atomically updates `archive_streams` (requiring exact
+   checkpoint agreement and `finalized = 0`), removes completed
+   `archive_intents`, and inserts `archive_jobs` and `archive_cues` in
+   `journal.sqlite3` (`user_version = 6`, `synchronous = FULL`), disarming
+   companion rollback guards only after SQLite commits.
+5. On any validation failure, non-zero FFmpeg exit, or restart after an
    interrupted write or interrupted `HeaderPatching` finalization,
-   `ArchiveWriter` validates filename ownership, preserves the original
-   `reserved_bytes`, restores the growing Segment header and front region
-   if header patching was interrupted, and truncates only the uncommitted
-   tail back to `committed_bytes`. Source originals are never modified or
-   deleted on failure.
+   `ArchiveWriter` acquires the exclusive stream lock before recovery,
+   preserves the original `reserved_bytes`, restores the growing Segment
+   header and front region if header patching was interrupted, and
+   truncates only the uncommitted tail back to `committed_bytes`. Source
+   originals are never modified or deleted on failure.
 
 ## Track validation, late tracks, and continuity
 

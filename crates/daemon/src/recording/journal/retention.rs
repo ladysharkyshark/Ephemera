@@ -65,7 +65,11 @@ pub fn recording_usage(directory: &Path, expected: &BroadcastId) -> Result<(Opti
         }
     }
     if version >= 6 {
-        let mut streams = tx.prepare("SELECT file_name FROM archive_streams")?;
+        let mut streams = tx.prepare(
+            "SELECT file_name FROM archive_streams
+             UNION
+             SELECT file_name FROM archive_intents",
+        )?;
         let mut rows = streams.query([])?;
         while let Some(row) = rows.next()? {
             let name = row.get_ref(0)?.as_str()?;
@@ -117,6 +121,10 @@ pub fn owned_recording(
 
     let mut archives_map = BTreeMap::new();
     if version >= 6 {
+        let has_intents: bool = tx.prepare("SELECT 1 FROM archive_intents")?.exists([])?;
+        if has_intents {
+            return Err("recording has unreconciled archive intent".into());
+        }
         let interrupted: bool = tx
             .prepare(
                 "SELECT 1 FROM archive_header_journal

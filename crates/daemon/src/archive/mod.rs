@@ -12,7 +12,7 @@ pub mod tracks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -159,8 +159,8 @@ pub struct FinalizeReport {
 }
 
 /// Structured archive writer errors so callers can distinguish track
-/// incompatibility, late tracks, coverage shortfalls, and staging conflicts
-/// from I/O or container failures while keeping source originals intact.
+/// incompatibility, late tracks, coverage shortfalls, locking conflicts, and
+/// staging errors from I/O or container failures while keeping originals safe.
 #[derive(Debug)]
 pub enum ArchiveError {
     IncompatibleTracks(String),
@@ -170,6 +170,7 @@ pub enum ArchiveError {
     IncompleteCoverage(String),
     AudioContinuity(String),
     ClusterTooLarge(String),
+    StreamLocked(String),
     StagedJobPending,
     StagedJobMismatch,
     AlreadyFinalized,
@@ -192,6 +193,7 @@ impl fmt::Display for ArchiveError {
             Self::IncompleteCoverage(msg) => write!(f, "incomplete media coverage: {msg}"),
             Self::AudioContinuity(msg) => write!(f, "audio continuity violation: {msg}"),
             Self::ClusterTooLarge(msg) => write!(f, "cluster exceeds bound: {msg}"),
+            Self::StreamLocked(msg) => write!(f, "archive stream is locked: {msg}"),
             Self::StagedJobPending => {
                 write!(f, "another staged job is already pending on this writer")
             }
@@ -210,7 +212,9 @@ impl fmt::Display for ArchiveError {
 impl std::error::Error for ArchiveError {}
 
 /// Pending, disk-synced job ready to be committed atomically to SQLite.
-/// Bound to the exact [`ArchiveWriter`] and checkpoint that staged it.
+/// Bound to the exact [`ArchiveWriter`] and checkpoint that staged it, and
+/// holds exclusive locks plus armed rollback guards on any staged companions
+/// until [`ArchiveWriter::commit_staged`] succeeds.
 pub struct StagedJob {
     writer_id: u64,
     token: u64,
@@ -224,32 +228,79 @@ pub struct StagedJob {
     dropped_duplicate_audio_packets: u64,
     staged_companions: Vec<StagedCompanion>,
     write_stats: WriteStats,
+    dir_synced: bool,
 }
 
+/// Exclusive OS-locked file handle. Calls `unlock()` explicitly on drop so
+/// a concurrent `fork()`/`exec()` in another thread (spawning FFmpeg/ffprobe)
+/// can never keep the open file description's `flock` alive past close.
+struct LockedFile(File);
+
+impl LockedFile {
+    fn lock(file: File, stream: &str) -> Result<Self> {
+        file.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => Box::new(ArchiveError::StreamLocked(format!(
+                "stream '{stream}' is already open by another writer"
+            ))) as Box<dyn std::error::Error + Send + Sync>,
+            TryLockError::Error(io_err) => {
+                Box::new(io_err) as Box<dyn std::error::Error + Send + Sync>
+            }
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Armed companion rollback guard holding the companion's exclusive file lock
+/// from staging through SQLite commit (or automatic truncation on drop/error).
 struct StagedCompanion {
-    path: PathBuf,
+    file: LockedFile,
     previous_len: u64,
-    created_new: bool,
+    armed: bool,
     stream_state: ArchiveStreamState,
     job_record: ArchiveJobRecord,
     cues: Vec<ArchiveCuePoint>,
     dropped_duplicate_audio_packets: u64,
 }
 
-struct PendingStageGuard {
-    token: u64,
-    companions: Vec<(PathBuf, u64, bool)>,
+impl Drop for StagedCompanion {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.file.set_len(self.previous_len);
+            let _ = self.file.sync_all();
+        }
+    }
 }
 
 /// Incremental Matroska writer bound to one recording directory and one stream
-/// (`"main"` or a named companion stream).
+/// (`"main"` or a named companion stream). Holds an exclusive OS file lock on
+/// the underlying MKV for its entire lifetime.
 pub struct ArchiveWriter {
     writer_id: u64,
     stream: String,
     file_name: String,
     path: PathBuf,
-    file: File,
-    created_uncommitted: bool,
+    file: LockedFile,
+    needs_dir_sync: bool,
+    dir_sync_count: u64,
     config: ArchiveConfig,
     state: Option<ArchiveStreamState>,
     layout: Option<TrackLayout>,
@@ -257,42 +308,117 @@ pub struct ArchiveWriter {
     next_job_index: u64,
     committed_archive_ns: i128,
     next_stage_token: u64,
-    pending_stage: Option<PendingStageGuard>,
+    pending_stage_token: Option<u64>,
     stats: WriteStats,
 }
 
 impl Drop for ArchiveWriter {
     fn drop(&mut self) {
-        if let Some(guard) = self.pending_stage.take() {
+        if self.pending_stage_token.take().is_some() {
             self.rollback_uncommitted();
-            rollback_companion_paths(&guard.companions);
-        }
-        if self.state.is_none() && self.created_uncommitted {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn rollback_companion_paths(companions: &[(PathBuf, u64, bool)]) {
-    for (path, previous_len, created_new) in companions {
-        if *created_new {
-            let _ = fs::remove_file(path);
-        } else if let Ok(file) = OpenOptions::new().write(true).open(path) {
-            let _ = file.set_len(*previous_len);
-            let _ = file.sync_all();
+fn sync_directory(directory: &Path) -> Result<()> {
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+/// Open or recover a brand-new (pre-first-checkpoint) archive file after
+/// persisting its ownership intent in SQLite. Refuses pre-existing unrelated
+/// files while recovering our own crashed pre-commit files cleanly.
+fn open_or_create_intent_file(
+    journal: &mut Journal,
+    stream: &str,
+    file_name: &str,
+    path: &Path,
+) -> Result<(LockedFile, bool)> {
+    if let Some(owner) = journal.archive_stream_by_file(file_name)?
+        && owner != stream
+    {
+        return Err(
+            format!("archive file '{file_name}' is already owned by stream '{owner}'").into(),
+        );
+    }
+    if let Some(owner) = journal.archive_intent_by_file(file_name)?
+        && owner != stream
+    {
+        return Err(format!(
+            "archive file '{file_name}' already has an ownership intent for stream '{owner}'"
+        )
+        .into());
+    }
+
+    match journal.archive_intent(stream)? {
+        Some(existing_file) => {
+            if existing_file != file_name {
+                return Err(format!(
+                    "archive stream '{stream}' already has an intent for '{existing_file}'"
+                )
+                .into());
+            }
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "archive path '{file_name}' for stream '{stream}' is not a regular file"
+                        )
+                        .into());
+                    }
+                    let raw = OpenOptions::new().read(true).write(true).open(path)?;
+                    let mut file = LockedFile::lock(raw, stream)?;
+                    if file.metadata()?.len() > 0 {
+                        file.set_len(0)?;
+                        file.sync_all()?;
+                    }
+                    file.seek(SeekFrom::Start(0))?;
+                    Ok((file, true))
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let raw = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(path)?;
+                    let file = LockedFile::lock(raw, stream)?;
+                    sync_directory(journal.directory())?;
+                    Ok((file, true))
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        None => {
+            if path.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "unowned file already exists at archive destination '{file_name}'"
+                )
+                .into());
+            }
+            // Persist ownership intent BEFORE creating the file on disk.
+            journal.record_archive_intent(stream, file_name)?;
+            let raw = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            let file = LockedFile::lock(raw, stream)?;
+            sync_directory(journal.directory())?;
+            Ok((file, true))
         }
     }
 }
 
 /// Open an existing journal-committed archive stream without creating it,
-/// recover any interrupted header mutation recorded in `archive_header_journal`,
+/// acquire an exclusive OS lock BEFORE touching or recovering bytes, recover
+/// any interrupted header mutation recorded in `archive_header_journal`,
 /// truncate only uncommitted tail bytes, and verify the committed `Tracks` header.
 fn open_and_verify_existing_stream(
     journal: &mut Journal,
     stream: &str,
     path: &Path,
     state: &ArchiveStreamState,
-) -> Result<File> {
+) -> Result<LockedFile> {
     if state.reserved_bytes < 512 || state.tracks_offset < state.reserved_bytes {
         return Err("invalid archive reservation metadata in journal".into());
     }
@@ -306,7 +432,10 @@ fn open_and_verify_existing_stream(
         )
         .into());
     }
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let raw = OpenOptions::new().read(true).write(true).open(path)?;
+    // Acquire exclusive ownership BEFORE any recovery, truncation, or inspection.
+    let mut file = LockedFile::lock(raw, stream)?;
+
     let actual_len = file.metadata()?.len();
     if actual_len < state.committed_bytes {
         return Err(format!(
@@ -361,7 +490,7 @@ fn open_and_verify_existing_stream(
     let tracks_pos = state.segment_data_offset + state.tracks_offset;
     file.seek(SeekFrom::Start(tracks_pos))?;
     let header =
-        ebml::read_header(&mut file)?.ok_or("missing Tracks element at committed checkpoint")?;
+        ebml::read_header(&mut *file)?.ok_or("missing Tracks element at committed checkpoint")?;
     if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
         return Err("committed Tracks header does not match journal".into());
     }
@@ -398,8 +527,8 @@ fn restore_growing_header(file: &mut File, state: &ArchiveStreamState) -> Result
 
 impl ArchiveWriter {
     /// Open or resume the primary `"main"` archive stream (`archive.mkv`).
-    /// Validates any existing checkpoint, recovers interrupted header patches,
-    /// and truncates only uncommitted tail bytes.
+    /// Acquires exclusive ownership, validates any existing checkpoint, recovers
+    /// interrupted header patches, and truncates only uncommitted tail bytes.
     pub fn open(journal: &mut Journal, config: ArchiveConfig) -> Result<Self> {
         Self::open_stream(journal, MAIN_STREAM, MAIN_FILE_NAME, config)
     }
@@ -428,7 +557,7 @@ impl ArchiveWriter {
         }
         let path = journal.directory().join(file_name);
 
-        let (file, created_uncommitted, state, layout, audio_state, next_job_index, committed_ns) =
+        let (file, needs_dir_sync, state, layout, audio_state, next_job_index, committed_ns) =
             match existing {
                 Some(state) => {
                     if state.file_name != file_name {
@@ -458,18 +587,9 @@ impl ArchiveWriter {
                     )
                 }
                 None => {
-                    if path.symlink_metadata().is_ok() {
-                        return Err(format!(
-                            "unowned file already exists at archive destination '{file_name}'"
-                        )
-                        .into());
-                    }
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)?;
-                    (file, true, None, None, BTreeMap::new(), 0, 0)
+                    let (file, needs_sync) =
+                        open_or_create_intent_file(journal, stream, file_name, &path)?;
+                    (file, needs_sync, None, None, BTreeMap::new(), 0, 0)
                 }
             };
 
@@ -479,7 +599,8 @@ impl ArchiveWriter {
             file_name: file_name.to_owned(),
             path,
             file,
-            created_uncommitted,
+            needs_dir_sync,
+            dir_sync_count: 0,
             config,
             state,
             layout,
@@ -487,7 +608,7 @@ impl ArchiveWriter {
             next_job_index,
             committed_archive_ns: committed_ns,
             next_stage_token: 1,
-            pending_stage: None,
+            pending_stage_token: None,
             stats: WriteStats::default(),
         })
     }
@@ -509,7 +630,11 @@ impl ArchiveWriter {
     }
 
     pub fn has_pending_stage(&self) -> bool {
-        self.pending_stage.is_some()
+        self.pending_stage_token.is_some()
+    }
+
+    pub fn dir_sync_count(&self) -> u64 {
+        self.dir_sync_count
     }
 
     pub fn stats(&self) -> WriteStats {
@@ -530,37 +655,28 @@ impl ArchiveWriter {
     /// Discard any outstanding staged bytes (e.g. if a [`StagedJob`] handle was
     /// dropped without calling [`Self::commit_staged`] or [`Self::abort_staged`]).
     pub fn discard_pending_stage(&mut self) -> Result<()> {
-        if let Some(guard) = self.pending_stage.take() {
+        if self.pending_stage_token.take().is_some() {
             self.rollback_uncommitted();
-            rollback_companion_paths(&guard.companions);
         }
         Ok(())
     }
 
     /// Stream bounded clusters from `reader` (e.g. FFmpeg stdout), validate
     /// tracks, rebase timestamps, check independent starts, coverage & audio
-    /// continuity, flush bytes to disk, and return a [`StagedJob`] ready for
-    /// SQLite commit. Only one staged job may be active per writer at a time.
+    /// continuity, flush bytes (and new directory entries) to disk, and return
+    /// a [`StagedJob`] ready for SQLite commit.
     pub fn stage_job_from_reader<R: Read>(
         &mut self,
         journal: &mut Journal,
         reader: R,
         job: &JobSpec,
     ) -> Result<StagedJob> {
-        if self.pending_stage.is_some() {
+        if self.pending_stage_token.is_some() {
             return Err(Box::new(ArchiveError::StagedJobPending));
         }
         match self.stage_job_inner(journal, reader, job) {
             Ok(staged) => {
-                let companions = staged
-                    .staged_companions
-                    .iter()
-                    .map(|c| (c.path.clone(), c.previous_len, c.created_new))
-                    .collect();
-                self.pending_stage = Some(PendingStageGuard {
-                    token: staged.token,
-                    companions,
-                });
+                self.pending_stage_token = Some(staged.token);
                 Ok(staged)
             }
             Err(err) => {
@@ -641,15 +757,14 @@ impl ArchiveWriter {
 
         let mut local_origin_ticks: Option<i64> = None;
         let mut first_video_checked = false;
-        let mut video_frame_count = 0u64;
-        let mut max_video_pts_ticks: Option<i64> = None;
-        let mut last_video_block_dur_ticks: Option<i64> = None;
+        let mut video_frames: Vec<(i64, Option<i64>)> = Vec::new();
         let mut job_byte_start: Option<u64> = None;
         let mut cluster_count = 0u64;
         let mut job_cues: Vec<ArchiveCuePoint> = Vec::new();
         let mut write_stats = WriteStats::default();
 
-        self.file.seek(SeekFrom::Start(self.committed_bytes()))?;
+        let committed_pos = self.committed_bytes();
+        self.file.seek(SeekFrom::Start(committed_pos))?;
 
         while let Some(elem) = stream.next_segment_child(&mut buf)? {
             match elem {
@@ -800,45 +915,74 @@ impl ArchiveWriter {
                                 .checked_add(rel_from_origin)
                                 .ok_or("companion timestamp overflow")?;
 
-                            let final_pts = if route.track_config.track_type == TrackType::Audio {
-                                let at_cut = *comp
-                                    .audio_at_cut
-                                    .get(&route.remapped_track_number)
-                                    .unwrap_or(&false);
-                                let cont = comp
-                                    .audio_state
-                                    .get_mut(&route.remapped_track_number)
-                                    .ok_or("missing companion audio state")?;
-                                match cont.evaluate_block(
-                                    &route.track_config,
-                                    &block,
-                                    comp_pts,
-                                    timestamp_scale_ns,
-                                    self.config.audio_gap_tolerance_ns,
-                                    at_cut,
-                                    job.allow_gap_before,
-                                ) {
-                                    Ok(AudioDecision::Keep(ts)) => {
-                                        comp.audio_at_cut
-                                            .insert(route.remapped_track_number, false);
-                                        *comp
-                                            .audio_kept_this_job
-                                            .entry(route.remapped_track_number)
-                                            .or_insert(0) += 1;
-                                        ts
+                            let final_pts = match route.track_config.track_type {
+                                TrackType::Video => {
+                                    // Enforce independent keyframe start & closed-GOP order for
+                                    // companion video tracks identically to the main video track.
+                                    if comp.video_local_origin.is_none() {
+                                        if !block.is_keyframe {
+                                            return Err(Box::new(
+                                                ArchiveError::NotIndependentStart(format!(
+                                                    "first video frame of companion '{}' is not a keyframe",
+                                                    comp.stream
+                                                )),
+                                            ));
+                                        }
+                                        comp.video_local_origin = Some(block.local_pts_ticks);
                                     }
-                                    Ok(AudioDecision::DropDuplicate) => {
-                                        comp.dropped_duplicate_audio += 1;
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        return Err(Box::new(ArchiveError::AudioContinuity(
-                                            err.to_string(),
+                                    let comp_vid_origin = comp.video_local_origin.unwrap();
+                                    if block.local_pts_ticks < comp_vid_origin {
+                                        return Err(Box::new(ArchiveError::NotIndependentStart(
+                                            format!(
+                                                "companion '{}' video frame PTS {} precedes keyframe PTS {} (open GOP)",
+                                                comp.stream, block.local_pts_ticks, comp_vid_origin
+                                            ),
                                         )));
                                     }
+                                    let block_dur =
+                                        block.block_duration.map(i64::try_from).transpose()?;
+                                    comp.video_frames.push((comp_pts, block_dur));
+                                    comp_pts
                                 }
-                            } else {
-                                comp_pts
+                                TrackType::Audio => {
+                                    let at_cut = *comp
+                                        .audio_at_cut
+                                        .get(&route.remapped_track_number)
+                                        .unwrap_or(&false);
+                                    let cont = comp
+                                        .audio_state
+                                        .get_mut(&route.remapped_track_number)
+                                        .ok_or("missing companion audio state")?;
+                                    match cont.evaluate_block(
+                                        &route.track_config,
+                                        &block,
+                                        comp_pts,
+                                        timestamp_scale_ns,
+                                        self.config.audio_gap_tolerance_ns,
+                                        at_cut,
+                                        job.allow_gap_before,
+                                    ) {
+                                        Ok(AudioDecision::Keep(ts)) => {
+                                            comp.audio_at_cut
+                                                .insert(route.remapped_track_number, false);
+                                            *comp
+                                                .audio_kept_this_job
+                                                .entry(route.remapped_track_number)
+                                                .or_insert(0) += 1;
+                                            ts
+                                        }
+                                        Ok(AudioDecision::DropDuplicate) => {
+                                            comp.dropped_duplicate_audio += 1;
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            return Err(Box::new(ArchiveError::AudioContinuity(
+                                                err.to_string(),
+                                            )));
+                                        }
+                                    }
+                                }
+                                TrackType::Subtitle | TrackType::Other(_) => comp_pts,
                             };
 
                             companion_buckets[route.companion_idx].push(RebasedBlock {
@@ -876,13 +1020,9 @@ impl ArchiveWriter {
                                     )));
                                 }
                                 if Some(track.track_number) == primary_video_track {
-                                    video_frame_count += 1;
-                                    if max_video_pts_ticks.is_none_or(|m| archive_pts >= m) {
-                                        max_video_pts_ticks = Some(archive_pts);
-                                        if let Some(dur) = block.block_duration {
-                                            last_video_block_dur_ticks = Some(i64::try_from(dur)?);
-                                        }
-                                    }
+                                    let dur =
+                                        block.block_duration.map(i64::try_from).transpose()?;
+                                    video_frames.push((archive_pts, dur));
                                 }
                                 archive_pts
                             }
@@ -974,15 +1114,17 @@ impl ArchiveWriter {
                         let comp = &mut companion_states[idx];
                         let primary_vid = comp.layout.primary_video().map(|t| t.track_number);
                         let encoded = encode_clusters(&bucket, primary_vid, primary_vid.is_none())?;
+                        let comp_file =
+                            comp.file.as_mut().ok_or("companion file handle missing")?;
                         for (cluster_bytes, cues) in encoded {
-                            let cluster_pos = comp.file.stream_position()?;
+                            let cluster_pos = comp_file.stream_position()?;
                             if comp.job_byte_start.is_none() {
                                 comp.job_byte_start = Some(cluster_pos);
                             }
                             let cluster_rel = cluster_pos
                                 .checked_sub(comp.segment_data_offset)
                                 .ok_or("companion cluster precedes Segment start")?;
-                            comp.file.write_all(&cluster_bytes)?;
+                            comp_file.write_all(&cluster_bytes)?;
                             comp.payload_bytes_written += cluster_bytes.len() as u64;
                             comp.cluster_count += 1;
                             for cue in cues {
@@ -1021,14 +1163,12 @@ impl ArchiveWriter {
         let archive_origin_ticks =
             round_div_i128(archive_origin_ns, i128::from(timestamp_scale_ns));
 
-        // Verify observed media coverage against the requested source span before committing.
+        // Verify full interior and boundary media coverage before syncing/committing.
         if let Some(video_track) = final_layout.primary_video() {
             validate_video_coverage(
                 video_track,
-                video_frame_count,
                 archive_origin_ticks,
-                max_video_pts_ticks,
-                last_video_block_dur_ticks,
+                &video_frames,
                 job_duration_ns,
                 timestamp_scale_ns,
             )?;
@@ -1041,9 +1181,28 @@ impl ArchiveWriter {
             self.config.audio_gap_tolerance_ns,
         )?;
 
-        // Verify coverage and flush companion files; include companion bytes in WriteStats.
-        let mut staged_companions = Vec::new();
+        // Validate and sync EVERY companion while keeping armed rollback guards active
+        // on every already-processed companion until commit_staged succeeds!
+        let mut staged_companions = Vec::with_capacity(companion_states.len());
+        let mut any_new_companion = false;
         for mut comp in companion_states {
+            let comp_origin_ticks =
+                round_div_i128(comp.archive_origin_ns, i128::from(timestamp_scale_ns));
+            if let Some(vtrack) = comp.layout.primary_video() {
+                if comp.video_local_origin.is_none() {
+                    return Err(Box::new(ArchiveError::NotIndependentStart(format!(
+                        "companion '{}' produced no video frames",
+                        comp.stream
+                    ))));
+                }
+                validate_video_coverage(
+                    vtrack,
+                    comp_origin_ticks,
+                    &comp.video_frames,
+                    job_duration_ns,
+                    timestamp_scale_ns,
+                )?;
+            }
             validate_audio_coverage(
                 &comp.layout,
                 &comp.audio_state,
@@ -1057,11 +1216,13 @@ impl ArchiveWriter {
                     comp.stream
                 ))));
             }
-            comp.file.sync_all()?;
-            let comp_end = comp.file.stream_position()?;
-            let comp_start_ticks = u64::try_from(
-                round_div_i128(comp.archive_origin_ns, i128::from(timestamp_scale_ns)).max(0),
-            )?;
+            let mut comp_file = comp
+                .file
+                .take()
+                .ok_or("companion file handle missing during sync")?;
+            comp_file.sync_all()?;
+            let comp_end = comp_file.stream_position()?;
+            let comp_start_ticks = u64::try_from(comp_origin_ticks.max(0))?;
             let comp_end_ticks = u64::try_from(
                 round_div_i128(
                     comp.archive_origin_ns + job_duration_ns,
@@ -1071,6 +1232,9 @@ impl ArchiveWriter {
             )?;
             write_stats.header_bytes_written += comp.header_bytes_written;
             write_stats.payload_bytes_written += comp.payload_bytes_written;
+            if comp.created_new {
+                any_new_companion = true;
+            }
 
             let comp_state = ArchiveStreamState {
                 stream: comp.stream.clone(),
@@ -1099,11 +1263,14 @@ impl ArchiveWriter {
                 cluster_count: comp.cluster_count,
                 source_fragments: job.source_fragments.clone(),
             };
+            // Transfer ownership of the locked file & armed rollback directly into
+            // StagedCompanion; if any subsequent companion or main sync fails,
+            // StagedCompanion::drop rolls this companion back cleanly!
             comp.disarm_rollback = true;
             staged_companions.push(StagedCompanion {
-                path: comp.path.clone(),
+                file: comp_file,
                 previous_len: comp.previous_len,
-                created_new: comp.created_new,
+                armed: true,
                 stream_state: comp_state,
                 job_record: comp_job,
                 cues: std::mem::take(&mut comp.cues),
@@ -1113,6 +1280,15 @@ impl ArchiveWriter {
 
         // Flush main media bytes to stable storage BEFORE any journal commit.
         self.file.sync_all()?;
+
+        // Sync the containing directory after syncing newly created media files
+        // and before allowing their first SQLite checkpoint to commit.
+        let dir_synced = if self.needs_dir_sync || any_new_companion {
+            sync_directory(journal.directory())?;
+            true
+        } else {
+            false
+        };
 
         let archive_start_ticks = u64::try_from(
             round_div_i128(archive_origin_ns, i128::from(timestamp_scale_ns)).max(0),
@@ -1166,13 +1342,13 @@ impl ArchiveWriter {
             dropped_duplicate_audio_packets: dropped_duplicate_audio,
             staged_companions,
             write_stats,
+            dir_synced,
         })
     }
 
     fn verify_staged_handle(&self, staged: &StagedJob) -> Result<()> {
-        let active_token = self.pending_stage.as_ref().map(|g| g.token);
         if staged.writer_id != self.writer_id
-            || active_token != Some(staged.token)
+            || self.pending_stage_token != Some(staged.token)
             || staged.expected_committed_bytes != self.committed_bytes()
             || staged.expected_job_index != self.next_job_index
         {
@@ -1185,25 +1361,37 @@ impl ArchiveWriter {
     pub fn commit_staged(
         &mut self,
         journal: &mut Journal,
-        staged: StagedJob,
+        mut staged: StagedJob,
     ) -> Result<CommitOutcome> {
         self.verify_staged_handle(&staged)?;
-        let guard = self.pending_stage.take().unwrap();
+        self.pending_stage_token = None;
 
-        let mut batch: Vec<(&ArchiveStreamState, &ArchiveJobRecord, &[ArchiveCuePoint])> =
-            Vec::with_capacity(1 + staged.staged_companions.len());
-        batch.push((&staged.stream_state, &staged.job_record, &staged.cues));
-        for comp in &staged.staged_companions {
-            batch.push((&comp.stream_state, &comp.job_record, &comp.cues));
-        }
-        if let Err(err) = journal.commit_archive_batch(&batch) {
+        let commit_res = {
+            let mut batch: Vec<(&ArchiveStreamState, &ArchiveJobRecord, &[ArchiveCuePoint])> =
+                Vec::with_capacity(1 + staged.staged_companions.len());
+            batch.push((&staged.stream_state, &staged.job_record, &staged.cues));
+            for comp in &staged.staged_companions {
+                batch.push((&comp.stream_state, &comp.job_record, &comp.cues));
+            }
+            journal.commit_archive_batch(&batch)
+        };
+        if let Err(err) = commit_res {
             self.rollback_uncommitted();
-            rollback_companion_paths(&guard.companions);
+            // Dropping `staged` runs StagedCompanion::drop on every armed companion.
+            drop(staged);
             return Err(err);
         }
 
+        // Disarm companion rollback guards ONLY AFTER SQLite commit succeeded.
+        for comp in &mut staged.staged_companions {
+            comp.armed = false;
+        }
+        if staged.dir_synced {
+            self.dir_sync_count += 1;
+        }
+        self.needs_dir_sync = false;
+
         let layout: TrackLayout = serde_json::from_str(&staged.stream_state.track_layout_json)?;
-        self.created_uncommitted = false;
         self.state = Some(staged.stream_state);
         self.layout = Some(layout);
         self.audio_state = staged.next_audio_state;
@@ -1217,8 +1405,8 @@ impl ArchiveWriter {
             .staged_companions
             .into_iter()
             .map(|c| CompanionCommit {
-                stream: c.stream_state.stream,
-                file_name: c.stream_state.file_name,
+                stream: c.stream_state.stream.clone(),
+                file_name: c.stream_state.file_name.clone(),
                 job_index: c.job_record.job_index,
                 byte_range: c.job_record.byte_start..c.job_record.byte_end,
                 cluster_count: c.job_record.cluster_count,
@@ -1242,9 +1430,10 @@ impl ArchiveWriter {
     /// Discard a staged job and truncate uncommitted tail bytes back to the last checkpoint.
     pub fn abort_staged(&mut self, staged: StagedJob) -> Result<()> {
         self.verify_staged_handle(&staged)?;
-        let guard = self.pending_stage.take().unwrap();
+        self.pending_stage_token = None;
         self.rollback_uncommitted();
-        rollback_companion_paths(&guard.companions);
+        // Dropping `staged` truncates every armed companion while holding its lock.
+        drop(staged);
         Ok(())
     }
 
@@ -1309,7 +1498,7 @@ impl ArchiveWriter {
         journal: &mut Journal,
         options: &FinalizeOptions,
     ) -> Result<FinalizeReport> {
-        if self.pending_stage.is_some() {
+        if self.pending_stage_token.is_some() {
             return Err(Box::new(ArchiveError::StagedJobPending));
         }
         let state = self
@@ -1462,45 +1651,136 @@ impl ArchiveWriter {
     }
 }
 
+/// Validate video coverage across the entire requested span in presentation
+/// order (allowing arbitrary B-frame decode reordering):
+/// - Constant-rate tracks (`DefaultDuration` present): checks frame count,
+///   every consecutive presentation gap, and total covered span against the
+///   declared cadence.
+/// - Variable-rate tracks (`DefaultDuration` absent): validates explicit
+///   `BlockDuration` intervals (or inferred cadence) in presentation order so
+///   missing interior intervals cannot hide behind first/last frame timestamps.
 fn validate_video_coverage(
     video_track: &TrackConfig,
-    frame_count: u64,
     archive_origin_ticks: i64,
-    max_video_pts_ticks: Option<i64>,
-    last_block_dur_ticks: Option<i64>,
+    frames: &[(i64, Option<i64>)],
     job_duration_ns: i128,
     timestamp_scale_ns: u64,
 ) -> Result<()> {
-    let Some(max_pts) = max_video_pts_ticks else {
-        return Err(Box::new(ArchiveError::IncompleteCoverage(
-            "video track produced no frames".into(),
-        )));
-    };
-    let span_ticks = max_pts - archive_origin_ticks;
-    let expected_ticks = round_div_i128(job_duration_ns, i128::from(timestamp_scale_ns));
-    let frame_dur_ticks = last_block_dur_ticks
-        .or_else(|| {
-            video_track
-                .default_duration_ns
-                .map(|d| round_div_i128(i128::from(d), i128::from(timestamp_scale_ns)).max(1))
-        })
-        .or_else(|| {
-            (frame_count >= 2 && span_ticks > 0)
-                .then(|| round_div_i128(i128::from(span_ticks), i128::from(frame_count - 1)).max(1))
-        })
-        .unwrap_or(0);
-    let covered_ticks = span_ticks + frame_dur_ticks;
-    let shortfall_slack = (frame_dur_ticks * 2).max(2);
-    let overshoot_slack = (frame_dur_ticks * 2).max(100);
-    if covered_ticks + shortfall_slack < expected_ticks {
+    if frames.is_empty() {
         return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
-            "video track {} covers only {covered_ticks} ticks of requested {expected_ticks}-tick span",
+            "video track {} produced no frames",
             video_track.track_number
         ))));
     }
-    if covered_ticks > expected_ticks + overshoot_slack {
+    let mut sorted = frames.to_vec();
+    sorted.sort_unstable_by_key(|&(pts, _)| pts);
+
+    for pair in sorted.windows(2) {
+        if pair[1].0 <= pair[0].0 {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "video track {} has duplicate presentation timestamp {}",
+                video_track.track_number, pair[1].0
+            ))));
+        }
+    }
+
+    let scale = i128::from(timestamp_scale_ns);
+    let expected_ticks = round_div_i128(job_duration_ns, scale);
+
+    if let Some(def_ns) = video_track.default_duration_ns
+        && def_ns > 0
+    {
+        let def_ticks_ceil = ((i128::from(def_ns) + scale - 1) / scale) as i64;
+        let def_ticks_round = round_div_i128(i128::from(def_ns), scale).max(1);
+
+        // Leading frame must align with job start within one frame cadence.
+        if (sorted[0].0 - archive_origin_ticks).abs() > def_ticks_ceil + 2 {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "video track {} starts at {} ticks instead of {}",
+                video_track.track_number, sorted[0].0, archive_origin_ticks
+            ))));
+        }
+
+        // Check total frame count against declared frame cadence.
+        let expected_frames = round_div_i128(job_duration_ns, i128::from(def_ns)).max(1);
+        let actual_frames = i64::try_from(sorted.len())?;
+        if (actual_frames - expected_frames).abs() > 1 {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "video track {} has {actual_frames} frames, expected ~{expected_frames} for {expected_ticks}-tick span",
+                video_track.track_number
+            ))));
+        }
+
+        // Check every consecutive presentation interval for interior missing frames.
+        let max_gap = def_ticks_ceil + 2;
+        for pair in sorted.windows(2) {
+            let gap = pair[1].0 - pair[0].0;
+            if gap > max_gap {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "video track {} missing interior frames (gap {gap} ticks > max {max_gap} ticks)",
+                    video_track.track_number
+                ))));
+            }
+        }
+
+        let last = sorted.last().unwrap();
+        let last_dur = last.1.unwrap_or(def_ticks_round);
+        let covered_ticks = (last.0 - archive_origin_ticks) + last_dur;
+        let slack = def_ticks_ceil + 2;
+        if (covered_ticks - expected_ticks).abs() > slack {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",
+                video_track.track_number
+            ))));
+        }
+        return Ok(());
+    }
+
+    // Variable-rate video track (no DefaultDuration).
+    if (sorted[0].0 - archive_origin_ticks).abs() > 2 {
         return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
-            "video track {} covers {covered_ticks} ticks, exceeding requested {expected_ticks}-tick span",
+            "variable-rate video track {} starts at {} ticks instead of {}",
+            video_track.track_number, sorted[0].0, archive_origin_ticks
+        ))));
+    }
+    let min_delta = sorted
+        .windows(2)
+        .map(|p| p[1].0 - p[0].0)
+        .min()
+        .unwrap_or(0);
+    for pair in sorted.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        if let Some(dur) = pair[0].1 {
+            if gap > dur + 2 {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "variable-rate video track {} has uncovered interior gap ({gap} ticks > BlockDuration {dur})",
+                    video_track.track_number
+                ))));
+            }
+        } else {
+            // Without BlockDuration, reject large unrepresented gaps between frames.
+            let allowed = (min_delta * 2).max(2);
+            if gap > allowed || (sorted.len() == 2 && gap > 100) {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "variable-rate video track {} has unrepresented interior gap of {gap} ticks",
+                    video_track.track_number
+                ))));
+            }
+        }
+    }
+
+    let last = sorted.last().unwrap();
+    let fallback_dur = if sorted.len() >= 2 && min_delta <= 100 {
+        min_delta
+    } else {
+        0
+    };
+    let last_dur = last.1.unwrap_or(fallback_dur);
+    let covered_ticks = (last.0 - archive_origin_ticks) + last_dur;
+    let slack = last_dur.max(2) + 2;
+    if covered_ticks + slack < expected_ticks || covered_ticks > expected_ticks + slack.max(100) {
+        return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+            "variable-rate video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",
             video_track.track_number
         ))));
     }
@@ -1690,8 +1970,7 @@ struct CompanionTarget {
 struct CompanionStaging {
     stream: String,
     file_name: String,
-    path: PathBuf,
-    file: File,
+    file: Option<LockedFile>,
     previous_len: u64,
     created_new: bool,
     segment_data_offset: u64,
@@ -1701,6 +1980,8 @@ struct CompanionStaging {
     archive_origin_ns: i128,
     tracks_ebml: Vec<u8>,
     layout: TrackLayout,
+    video_local_origin: Option<i64>,
+    video_frames: Vec<(i64, Option<i64>)>,
     audio_state: BTreeMap<u64, AudioTrackContinuity>,
     audio_at_cut: HashMap<u64, bool>,
     audio_kept_this_job: HashMap<u64, u64>,
@@ -1716,13 +1997,11 @@ struct CompanionStaging {
 
 impl Drop for CompanionStaging {
     fn drop(&mut self) {
-        if !self.disarm_rollback {
-            if self.created_new {
-                let _ = fs::remove_file(&self.path);
-            } else {
-                let _ = self.file.set_len(self.previous_len);
-                let _ = self.file.sync_all();
-            }
+        if !self.disarm_rollback
+            && let Some(file) = self.file.as_ref()
+        {
+            let _ = file.set_len(self.previous_len);
+            let _ = file.sync_all();
         }
     }
 }
@@ -1783,8 +2062,7 @@ fn prepare_companions(
                 CompanionStaging {
                     stream,
                     file_name,
-                    path,
-                    file,
+                    file: Some(file),
                     previous_len: state.committed_bytes,
                     created_new: false,
                     segment_data_offset: state.segment_data_offset,
@@ -1794,6 +2072,8 @@ fn prepare_companions(
                     archive_origin_ns,
                     tracks_ebml: state.tracks_ebml,
                     layout: locked,
+                    video_local_origin: None,
+                    video_frames: Vec::new(),
                     audio_state,
                     audio_at_cut,
                     audio_kept_this_job: HashMap::new(),
@@ -1808,17 +2088,8 @@ fn prepare_companions(
                 }
             }
             None => {
-                if path.symlink_metadata().is_ok() {
-                    return Err(format!(
-                        "unowned file already exists at companion destination '{file_name}'"
-                    )
-                    .into());
-                }
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?;
+                let (mut file, created_new) =
+                    open_or_create_intent_file(journal, &stream, &file_name, &path)?;
                 let init = write_initial_header(
                     &mut file,
                     raw_ebml,
@@ -1835,10 +2106,9 @@ fn prepare_companions(
                 CompanionStaging {
                     stream,
                     file_name,
-                    path,
-                    file,
+                    file: Some(file),
                     previous_len: 0,
-                    created_new: true,
+                    created_new,
                     segment_data_offset: init.segment_data_offset,
                     reserved_bytes,
                     tracks_offset: init.tracks_offset,
@@ -1846,6 +2116,8 @@ fn prepare_companions(
                     archive_origin_ns: 0,
                     tracks_ebml: comp_tracks_ebml,
                     layout: comp_layout,
+                    video_local_origin: None,
+                    video_frames: Vec::new(),
                     audio_state,
                     audio_at_cut,
                     audio_kept_this_job: HashMap::new(),
