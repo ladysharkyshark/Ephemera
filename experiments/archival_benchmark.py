@@ -827,19 +827,20 @@ def evaluate_quality(
 ) -> dict[str, float | None]:
     """Compute SSIM, PSNR, XPSNR, and optionally VMAF between distorted and reference."""
     # Single decode pass for SSIM + PSNR (plus optional slow single-threaded XPSNR).
-    # Align strictly by decoded frame index (setpts=N) so slight VFR/MKV ms rounding
-    # never shifts frame comparisons.
+    # Normalize both inputs to a common time base (AVTB) before assigning frame-index
+    # timestamps (setpts=N) so framesync pairs identical frame indices across containers
+    # with different native time bases (e.g. MP4 1/12800 vs MKV 1/1000).
     if has_xpsnr:
         fg = (
-            "[0:v]setpts=N,split=3[d1][d2][d3];"
-            "[1:v]setpts=N,split=3[r1][r2][r3];"
+            "[0:v]settb=AVTB,setpts=N,split=3[d1][d2][d3];"
+            "[1:v]settb=AVTB,setpts=N,split=3[r1][r2][r3];"
             "[d1][r1]ssim[s];[d2][r2]psnr[p];[d3][r3]xpsnr[x]"
         )
         maps = ["-map", "[s]", "-map", "[p]", "-map", "[x]"]
     else:
         fg = (
-            "[0:v]setpts=N,split=2[d1][d2];"
-            "[1:v]setpts=N,split=2[r1][r2];"
+            "[0:v]settb=AVTB,setpts=N,split=2[d1][d2];"
+            "[1:v]settb=AVTB,setpts=N,split=2[r1][r2];"
             "[d1][r1]ssim[s];[d2][r2]psnr[p]"
         )
         maps = ["-map", "[s]", "-map", "[p]"]
@@ -905,7 +906,7 @@ def evaluate_quality(
             "-i",
             str(reference),
             "-filter_complex",
-            f"[0:v]setpts=N[d];[1:v]setpts=N[r];[d][r]libvmaf={vmaf_opts}",
+            f"[0:v]settb=AVTB,setpts=N[d];[1:v]settb=AVTB,setpts=N[r];[d][r]libvmaf={vmaf_opts}",
             "-f",
             "null",
             "-",
@@ -1569,6 +1570,55 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
         _assert_pid_reaped(spawned_partial[0])
         assert not out2.exists() and not out3.exists()
         print("self-test concurrent-partial-startup-cleanup: PASS")
+
+        # 4. Cross-container quality scoring (25 fps MP4 vs losslessly remuxed MKV)
+        # MP4 uses 1/12800 time base while MKV uses 1/1000; without a common time base
+        # before setpts=N, framesync pairs different frame indices.
+        mp4_ref = root / "ref_25fps.mp4"
+        mkv_copy = root / "remux_25fps.mkv"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=25:d=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(mp4_ref),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-i", str(mp4_ref), "-c", "copy", str(mkv_copy)],
+            check=True,
+        )
+        caps = ffmpeg_capabilities(ffmpeg)
+        has_xpsnr = bool(caps["filters"]["xpsnr"])
+        has_vmaf = bool(caps["filters"]["libvmaf"])
+        scores = evaluate_quality(
+            ffmpeg,
+            mkv_copy,
+            mp4_ref,
+            has_xpsnr=has_xpsnr,
+            run_vmaf=has_vmaf,
+        )
+        assert scores["ssim_all"] == 1.0, f"Expected SSIM 1.0 across MP4/MKV, got {scores}"
+        assert scores["psnr_avg"] == 99.99, f"Expected PSNR inf (99.99) across MP4/MKV, got {scores}"
+        if has_xpsnr:
+            assert scores["xpsnr_y"] == 99.99, f"Expected XPSNR inf (99.99) across MP4/MKV, got {scores}"
+        if has_vmaf:
+            assert scores["vmaf"] is not None and scores["vmaf"] >= 99.0, (
+                f"Expected VMAF >= 99.0 across MP4/MKV, got {scores}"
+            )
+        print("self-test cross-container-timebase-quality: PASS")
 
 
 def main(argv: list[str] | None = None) -> int:

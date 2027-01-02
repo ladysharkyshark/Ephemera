@@ -104,8 +104,9 @@ channel identities are stored in Git).
 - Every one of the **47** single-job encodes passed exact video frame count
   parity (`video_frames_match = true`) and exact copied AAC packet count parity
   (`audio_packets_match = true`).
-- Quality filters aligned distorted and reference streams strictly by frame
-  index (`setpts=N`) to eliminate Matroska millisecond rounding drift.
+- Quality filters aligned distorted and reference streams on a common time base
+  and frame index (`settb=AVTB,setpts=N`) to eliminate cross-container time-base
+  mismatches and Matroska millisecond rounding drift.
 - Peak memory was recorded per child process via Linux `os.wait4(..., 0).ru_maxrss`
   (converted from KiB to MiB), plus 250 ms live `/proc/<pid>/status` `VmRSS`
   summing during concurrent batches. Storage figures use decimal GB
