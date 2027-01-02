@@ -236,7 +236,7 @@ pub struct StagedJob {
     dir_synced: bool,
 }
 
-/// Exclusive OS-locked file handle. Calls `unlock()` explicitly on drop so
+/// OS-locked file handle. Calls `unlock()` explicitly on drop so
 /// a concurrent `fork()`/`exec()` in another thread (spawning FFmpeg/ffprobe)
 /// can never keep the open file description's `flock` alive past close.
 struct LockedFile(File);
@@ -302,6 +302,7 @@ pub struct ArchiveWriter {
     writer_id: u64,
     recording: Recording,
     dir_identity: (u64, u64),
+    _recording_lease: LockedFile,
     stream: String,
     file_name: String,
     path: PathBuf,
@@ -603,6 +604,23 @@ impl ArchiveWriter {
             return Err("header and cluster limits must be at least 4096 bytes".into());
         }
         validate_archive_file_name(file_name)?;
+        // Retirement locks source exclusively before scanning ownership. Share
+        // the playback lease so capture can still hold the parent directory.
+        let source = journal.directory().join("source");
+        let lease = File::open(&source)?;
+        lease.try_lock_shared()?;
+        let lease = LockedFile(lease);
+        let held = lease.metadata()?;
+        let current = source.symlink_metadata()?;
+        if !current.is_dir() || (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+            return Err("recording source changed while acquiring archive lease".into());
+        }
+        let dir_meta = journal.directory().symlink_metadata()?;
+        if !dir_meta.is_dir() {
+            return Err("recording path is not a directory".into());
+        }
+        let dir_identity = (dir_meta.dev(), dir_meta.ino());
+
         let existing = journal.archive_stream(stream)?;
         if let Some(owner) = journal.archive_stream_by_file(file_name)?
             && owner != stream
@@ -650,16 +668,11 @@ impl ArchiveWriter {
                 }
             };
 
-        let dir_meta = journal.directory().symlink_metadata()?;
-        if !dir_meta.is_dir() {
-            return Err("recording path is not a directory".into());
-        }
-        let dir_identity = (dir_meta.dev(), dir_meta.ino());
-
         Ok(Self {
             writer_id: NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed),
             recording: journal.recording().clone(),
             dir_identity,
+            _recording_lease: lease,
             stream: stream.to_owned(),
             file_name: file_name.to_owned(),
             path,

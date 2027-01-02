@@ -2112,6 +2112,29 @@ fn pre_checkpoint_crash_recovers_main_and_companion_via_intent() -> Result<()> {
 }
 
 #[test]
+fn first_archive_creation_and_retirement_are_mutually_exclusive() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), test_recording())?;
+    let parent = File::open(dir.path())?;
+    let source = File::open(dir.path().join("source"))?;
+    // Pause retirement under both locks after its ownership scan.
+    parent.try_lock()?;
+    source.try_lock()?;
+    assert!(ArchiveWriter::open(&mut journal, ArchiveConfig::default()).is_err());
+    assert!(journal.archive_intent("main")?.is_none());
+    assert!(!dir.path().join("archive.mkv").exists());
+
+    // A capture writer may still own the parent when archival begins.
+    source.unlock()?;
+    let writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    parent.unlock()?;
+    assert!(source.try_lock().is_err());
+    drop(writer);
+    source.try_lock()?;
+    Ok(())
+}
+
+#[test]
 fn exclusive_stream_lock_prevents_concurrent_writers() -> Result<()> {
     let dir = tempdir()?;
     let rec_dir = dir.path().join("rec");
