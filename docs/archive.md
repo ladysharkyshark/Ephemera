@@ -44,17 +44,25 @@ buffer.
 
 Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
 
-1. `stage_job_from_reader` validates tracks and blocks, appends Clusters to
-   the `.mkv`, and calls `sync_all()` on the media file.
+1. `stage_job_from_reader` allows at most one active staged job per writer,
+   validates tracks, media coverage across the requested `source_span_us`
+   for video and every declared audio track, and block continuity, appends
+   Clusters to the `.mkv` (and any isolated companions), and calls
+   `sync_all()` on the media files.
 2. `commit_job_from_command` waits for FFmpeg to exit cleanly (`0`) while
    draining stderr concurrently so verbose encoder banners (such as SVT-AV1)
    cannot deadlock the pipe.
-3. `commit_staged` atomically updates `archive_streams`, `archive_jobs`,
-   and `archive_cues` in `journal.sqlite3` (`user_version = 6`,
+3. `commit_staged` verifies the staged handle matches the writer and
+   checkpoint, then atomically updates `archive_streams` (requiring exact
+   checkpoint agreement and `finalized = 0`), `archive_jobs`, and
+   `archive_cues` in `journal.sqlite3` (`user_version = 6`,
    `synchronous = FULL`).
 4. On any validation failure, non-zero FFmpeg exit, or restart after an
-   interrupted write, `ArchiveWriter` truncates only the uncommitted tail
-   back to `committed_bytes`. Source originals are never modified or
+   interrupted write or interrupted `HeaderPatching` finalization,
+   `ArchiveWriter` validates filename ownership, preserves the original
+   `reserved_bytes`, restores the growing Segment header and front region
+   if header patching was interrupted, and truncates only the uncommitted
+   tail back to `committed_bytes`. Source originals are never modified or
    deleted on failure.
 
 ## Track validation, late tracks, and continuity

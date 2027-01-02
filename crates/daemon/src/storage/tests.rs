@@ -381,3 +381,159 @@ fn a_separate_settings_volume_cannot_trigger_media_reclamation() {
     assert!(status.warning.is_some());
     assert!(path.is_dir());
 }
+
+#[test]
+fn completed_v5_recordings_remain_eligible_for_retention_without_migration() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let v5_dir = root.join("kick/old-v5");
+    fs::create_dir_all(v5_dir.join("source")).unwrap();
+    let db = rusqlite::Connection::open(v5_dir.join("journal.sqlite3")).unwrap();
+    db.execute_batch(include_str!("../recording/schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../recording/sources.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../recording/chat.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../recording/playback.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../recording/retention.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO recording(singleton,platform,broadcast_id,platform_start_utc_us,
+                               capture_start_utc_us,channel,completed_utc_us)
+         VALUES(1,'kick','old-v5',0,1,'example',2)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let storage = archive(
+        root,
+        Policy {
+            completed_target_bytes: 0,
+            expire_after_days: Some(1),
+            retention: Retention::DeleteExpired,
+            ..Policy::default()
+        },
+        || u64::MAX,
+    );
+    let before = storage.status().unwrap();
+    assert_eq!(before.recordings.len(), 1);
+    assert_eq!(before.recordings[0].protection, None);
+    assert!(before.recordings[0].expired);
+
+    storage.maintain().unwrap();
+    assert!(!v5_dir.exists());
+    assert!(storage.status().unwrap().recordings.is_empty());
+}
+
+#[test]
+fn retention_retires_journal_owned_archives_and_refuses_foreign_mkvs() {
+    use ephemerad::archive::ebml::{self, UNKNOWN_SEGMENT_HEADER, element_bytes, id, uint_element};
+    use ephemerad::archive::{ArchiveConfig, ArchiveWriter, FinalizeOptions, JobSpec};
+    use std::io::Cursor;
+
+    fn write_archive_recording(root: &Path, id_str: &str, completed: i64) -> PathBuf {
+        let dir = root.join("kick").join(id_str);
+        let broadcast = BroadcastId {
+            platform: "kick".into(),
+            id: id_str.into(),
+        };
+        let mut journal = Journal::create(
+            &dir,
+            Recording {
+                broadcast: broadcast.clone(),
+                platform_start_utc_us: 0,
+                capture_start_utc_us: 1,
+            },
+        )
+        .unwrap();
+        journal.observe_channel("example").unwrap();
+        let mut vinfo = uint_element(id::PIXEL_WIDTH, 160).unwrap();
+        vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96).unwrap());
+        let mut entry = uint_element(id::TRACK_NUMBER, 1).unwrap();
+        entry.extend(uint_element(id::TRACK_UID, 1).unwrap());
+        entry.extend(uint_element(id::TRACK_TYPE, 1).unwrap());
+        entry.extend(element_bytes(id::CODEC_ID, b"V_AV1").unwrap());
+        entry.extend(uint_element(id::DEFAULT_DURATION, 40_000_000).unwrap());
+        entry.extend(element_bytes(id::VIDEO, &vinfo).unwrap());
+        let tracks = element_bytes(id::TRACK_ENTRY, &entry).unwrap();
+
+        let ebml_body = element_bytes(id::DOC_TYPE, b"matroska").unwrap();
+        let mut stream = element_bytes(id::EBML, &ebml_body).unwrap();
+        stream.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+        stream
+            .extend(ephemerad::archive::cluster::encode_info(1_000_000, None, None, None).unwrap());
+        stream.extend(element_bytes(id::TRACKS, &tracks).unwrap());
+        let mut cbody = uint_element(id::TIMESTAMP, 0).unwrap();
+        for (rel, flags) in [(0i16, 0x80u8), (40i16, 0x00u8)] {
+            let mut b = Vec::new();
+            ebml::push_vint(&mut b, 1).unwrap();
+            b.extend_from_slice(&rel.to_be_bytes());
+            b.push(flags);
+            b.extend_from_slice(&[0xDE, 0xAD]);
+            cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b).unwrap());
+        }
+        stream.extend(element_bytes(id::CLUSTER, &cbody).unwrap());
+
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default()).unwrap();
+        writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..80_000,
+                    source_fragments: vec!["seg-0".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap();
+        writer
+            .finalize(&mut journal, &FinalizeOptions::default())
+            .unwrap();
+        drop(writer);
+        drop(journal);
+        finish_recording(&dir, &broadcast, completed).unwrap();
+        dir
+    }
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Clean finalized archive recording -> must be retired completely.
+    let owned_dir = write_archive_recording(root, "owned-mkv", 2);
+    assert!(owned_dir.join("archive.mkv").is_file());
+
+    // 2. Recording with an extra unowned MKV -> must be refused as Unrecognized.
+    let foreign_dir = write_archive_recording(root, "foreign-mkv", 3);
+    fs::write(foreign_dir.join("stray.mkv"), b"keep-me").unwrap();
+
+    // 3. Recording whose owned archive.mkv size no longer matches committed_bytes -> refused.
+    let altered_dir = write_archive_recording(root, "altered-mkv", 4);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(altered_dir.join("archive.mkv"))
+        .unwrap()
+        .set_len(128)
+        .unwrap();
+
+    let storage = archive(
+        root,
+        Policy {
+            completed_target_bytes: 0,
+            retention: Retention::DeleteOldest,
+            ..Policy::default()
+        },
+        || u64::MAX,
+    );
+    storage.maintain().unwrap();
+
+    assert!(!owned_dir.exists());
+    assert!(foreign_dir.join("archive.mkv").is_file());
+    assert_eq!(fs::read(foreign_dir.join("stray.mkv")).unwrap(), b"keep-me");
+    assert!(altered_dir.join("archive.mkv").is_file());
+
+    let remaining = storage.status().unwrap();
+    assert_eq!(remaining.recordings.len(), 2);
+}

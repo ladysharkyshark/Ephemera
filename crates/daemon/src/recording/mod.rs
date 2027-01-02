@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 pub use ephemera_api::playback::{PlayableRange, Source, Video};
 pub use journal::{
     ArchiveCuePoint, ArchiveHeaderJournal, ArchiveHeaderPhase, ArchiveJobRecord, ArchiveSnapshot,
-    ArchiveStreamState, AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent, SourceFile,
-    SourceFragment, SourceSnapshot, archive_snapshot, chat_history, finish_recording,
-    owned_sources, recording_summary, recording_usage, source_snapshot,
+    ArchiveStreamState, AudioFragment, ChatUpdate, ChatWriter, Journal, ObservedEvent,
+    OwnedRecording, SourceFile, SourceFragment, SourceSnapshot, archive_snapshot, chat_history,
+    finish_recording, owned_recording, owned_sources, recording_summary, recording_usage,
+    source_snapshot, validate_archive_file_name,
 };
 pub use timeline::{Position, Timeline};
 

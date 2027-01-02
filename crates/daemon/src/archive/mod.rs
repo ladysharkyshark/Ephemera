@@ -2,9 +2,9 @@
 //!
 //! Streams bounded clusters from FFmpeg stdout into a single growing Segment,
 //! validates track configuration, normalizes timestamps, preserves decode order,
-//! checks independent starts and audio sample continuity across cuts, isolates
-//! late tracks safely into companion files, and finalizes in place without
-//! rewriting committed media payloads.
+//! checks independent starts, media coverage, and audio sample continuity across
+//! cuts, isolates late tracks safely into companion files, and finalizes in place
+//! without rewriting committed media payloads.
 
 pub mod cluster;
 pub mod ebml;
@@ -12,11 +12,12 @@ pub mod tracks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use sha2::{Digest, Sha256};
@@ -35,7 +36,7 @@ use self::tracks::{
 };
 use crate::recording::{
     ArchiveCuePoint, ArchiveHeaderJournal, ArchiveHeaderPhase, ArchiveJobRecord,
-    ArchiveStreamState, Journal, Result,
+    ArchiveStreamState, Journal, Result, validate_archive_file_name,
 };
 
 pub const MAIN_STREAM: &str = "main";
@@ -51,6 +52,8 @@ pub const DEFAULT_MAX_HEADER_BYTES: usize = 1024 * 1024;
 /// Covers ±1 ms Matroska tick rounding on each side of a cut while rejecting
 /// even a single missing 20 ms Opus or 21.3 ms AAC packet.
 pub const DEFAULT_AUDIO_GAP_TOLERANCE_NS: i64 = 3_000_000;
+
+static NEXT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateTrackPolicy {
@@ -156,16 +159,19 @@ pub struct FinalizeReport {
 }
 
 /// Structured archive writer errors so callers can distinguish track
-/// incompatibility and late tracks from I/O or container failures while
-/// keeping source originals intact.
+/// incompatibility, late tracks, coverage shortfalls, and staging conflicts
+/// from I/O or container failures while keeping source originals intact.
 #[derive(Debug)]
 pub enum ArchiveError {
     IncompatibleTracks(String),
     LateTracks { extra_tracks: Vec<TrackConfig> },
     NonContiguousJob(String),
     NotIndependentStart(String),
+    IncompleteCoverage(String),
     AudioContinuity(String),
     ClusterTooLarge(String),
+    StagedJobPending,
+    StagedJobMismatch,
     AlreadyFinalized,
     Other(String),
 }
@@ -183,8 +189,18 @@ impl fmt::Display for ArchiveError {
             }
             Self::NonContiguousJob(msg) => write!(f, "non-contiguous job: {msg}"),
             Self::NotIndependentStart(msg) => write!(f, "job does not start independently: {msg}"),
+            Self::IncompleteCoverage(msg) => write!(f, "incomplete media coverage: {msg}"),
             Self::AudioContinuity(msg) => write!(f, "audio continuity violation: {msg}"),
             Self::ClusterTooLarge(msg) => write!(f, "cluster exceeds bound: {msg}"),
+            Self::StagedJobPending => {
+                write!(f, "another staged job is already pending on this writer")
+            }
+            Self::StagedJobMismatch => {
+                write!(
+                    f,
+                    "staged job does not match this writer or its current checkpoint"
+                )
+            }
             Self::AlreadyFinalized => write!(f, "archive stream is already finalized"),
             Self::Other(msg) => write!(f, "{msg}"),
         }
@@ -194,9 +210,12 @@ impl fmt::Display for ArchiveError {
 impl std::error::Error for ArchiveError {}
 
 /// Pending, disk-synced job ready to be committed atomically to SQLite.
-/// Dropping without calling [`ArchiveWriter::commit_staged`] leaves the MKV
-/// untouched on the next open/abort because the journal has not advanced.
+/// Bound to the exact [`ArchiveWriter`] and checkpoint that staged it.
 pub struct StagedJob {
+    writer_id: u64,
+    token: u64,
+    expected_committed_bytes: u64,
+    expected_job_index: u64,
     stream_state: ArchiveStreamState,
     job_record: ArchiveJobRecord,
     cues: Vec<ArchiveCuePoint>,
@@ -210,31 +229,177 @@ pub struct StagedJob {
 struct StagedCompanion {
     path: PathBuf,
     previous_len: u64,
+    created_new: bool,
     stream_state: ArchiveStreamState,
     job_record: ArchiveJobRecord,
     cues: Vec<ArchiveCuePoint>,
     dropped_duplicate_audio_packets: u64,
 }
 
+struct PendingStageGuard {
+    token: u64,
+    companions: Vec<(PathBuf, u64, bool)>,
+}
+
 /// Incremental Matroska writer bound to one recording directory and one stream
 /// (`"main"` or a named companion stream).
 pub struct ArchiveWriter {
+    writer_id: u64,
     stream: String,
     file_name: String,
     path: PathBuf,
     file: File,
+    created_uncommitted: bool,
     config: ArchiveConfig,
     state: Option<ArchiveStreamState>,
     layout: Option<TrackLayout>,
     audio_state: BTreeMap<u64, AudioTrackContinuity>,
     next_job_index: u64,
     committed_archive_ns: i128,
+    next_stage_token: u64,
+    pending_stage: Option<PendingStageGuard>,
     stats: WriteStats,
+}
+
+impl Drop for ArchiveWriter {
+    fn drop(&mut self) {
+        if let Some(guard) = self.pending_stage.take() {
+            self.rollback_uncommitted();
+            rollback_companion_paths(&guard.companions);
+        }
+        if self.state.is_none() && self.created_uncommitted {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn rollback_companion_paths(companions: &[(PathBuf, u64, bool)]) {
+    for (path, previous_len, created_new) in companions {
+        if *created_new {
+            let _ = fs::remove_file(path);
+        } else if let Ok(file) = OpenOptions::new().write(true).open(path) {
+            let _ = file.set_len(*previous_len);
+            let _ = file.sync_all();
+        }
+    }
+}
+
+/// Open an existing journal-committed archive stream without creating it,
+/// recover any interrupted header mutation recorded in `archive_header_journal`,
+/// truncate only uncommitted tail bytes, and verify the committed `Tracks` header.
+fn open_and_verify_existing_stream(
+    journal: &mut Journal,
+    stream: &str,
+    path: &Path,
+    state: &ArchiveStreamState,
+) -> Result<File> {
+    if state.reserved_bytes < 512 || state.tracks_offset < state.reserved_bytes {
+        return Err("invalid archive reservation metadata in journal".into());
+    }
+    let meta = path
+        .symlink_metadata()
+        .map_err(|_| format!("committed archive file '{}' is missing", state.file_name))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "committed archive path '{}' is not a regular file",
+            state.file_name
+        )
+        .into());
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let actual_len = file.metadata()?.len();
+    if actual_len < state.committed_bytes {
+        return Err(format!(
+            "archive file '{}' shorter than committed checkpoint ({actual_len} < {})",
+            state.file_name, state.committed_bytes
+        )
+        .into());
+    }
+
+    if !state.finalized {
+        if let Some(hj) = journal.archive_header_journal(stream)? {
+            match hj.phase {
+                ArchiveHeaderPhase::Idle => {}
+                ArchiveHeaderPhase::Finalized => {
+                    return Err(
+                        "inconsistent archive header journal: finalized phase on unfinalized stream"
+                            .into(),
+                    );
+                }
+                ArchiveHeaderPhase::TailAppended | ArchiveHeaderPhase::HeaderPatching => {
+                    if hj.tail_offset != state.committed_bytes {
+                        return Err(
+                            "archive header journal tail offset does not match checkpoint".into(),
+                        );
+                    }
+                    if actual_len > state.committed_bytes {
+                        file.set_len(state.committed_bytes)?;
+                    }
+                    if hj.phase == ArchiveHeaderPhase::HeaderPatching {
+                        restore_growing_header(&mut file, state)?;
+                    }
+                    file.sync_all()?;
+                    journal.set_archive_header_journal(
+                        &ArchiveHeaderJournal {
+                            stream: stream.to_owned(),
+                            phase: ArchiveHeaderPhase::Idle,
+                            tail_offset: state.committed_bytes,
+                            final_bytes: state.committed_bytes,
+                        },
+                        false,
+                    )?;
+                }
+            }
+        }
+        if file.metadata()?.len() > state.committed_bytes {
+            file.set_len(state.committed_bytes)?;
+            file.sync_all()?;
+        }
+    }
+
+    // Verify committed Tracks bytes are still intact at tracks_offset.
+    let tracks_pos = state.segment_data_offset + state.tracks_offset;
+    file.seek(SeekFrom::Start(tracks_pos))?;
+    let header =
+        ebml::read_header(&mut file)?.ok_or("missing Tracks element at committed checkpoint")?;
+    if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
+        return Err("committed Tracks header does not match journal".into());
+    }
+    let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
+    file.read_exact(&mut disk_tracks)?;
+    if disk_tracks != state.tracks_ebml {
+        return Err("committed Tracks payload does not match journal".into());
+    }
+    file.seek(SeekFrom::Start(state.committed_bytes))?;
+    Ok(file)
+}
+
+/// Restore the unknown-size Segment header and preliminary growing front region
+/// (`SeekHead` + `Void` + `Info`) after a crash during `HeaderPatching`.
+fn restore_growing_header(file: &mut File, state: &ArchiveStreamState) -> Result<()> {
+    let seg_start = state
+        .segment_data_offset
+        .checked_sub(UNKNOWN_SEGMENT_HEADER.len() as u64)
+        .ok_or("invalid Segment header offset")?;
+    let front = build_growing_front_region(
+        state.reserved_bytes,
+        state.tracks_offset,
+        state.timestamp_scale_ns,
+    )?;
+    file.seek(SeekFrom::Start(seg_start))?;
+    file.write_all(&UNKNOWN_SEGMENT_HEADER)?;
+    file.write_all(&front)?;
+    debug_assert_eq!(
+        file.stream_position()?,
+        state.segment_data_offset + state.reserved_bytes
+    );
+    Ok(())
 }
 
 impl ArchiveWriter {
     /// Open or resume the primary `"main"` archive stream (`archive.mkv`).
-    /// Validates any existing checkpoint and truncates only uncommitted tail bytes.
+    /// Validates any existing checkpoint, recovers interrupted header patches,
+    /// and truncates only uncommitted tail bytes.
     pub fn open(journal: &mut Journal, config: ArchiveConfig) -> Result<Self> {
         Self::open_stream(journal, MAIN_STREAM, MAIN_FILE_NAME, config)
     }
@@ -244,7 +409,7 @@ impl ArchiveWriter {
         journal: &mut Journal,
         stream: &str,
         file_name: &str,
-        config: ArchiveConfig,
+        mut config: ArchiveConfig,
     ) -> Result<Self> {
         if config.reserved_bytes < 512 {
             return Err("reserved_bytes must be at least 512".into());
@@ -252,86 +417,77 @@ impl ArchiveWriter {
         if config.max_cluster_bytes < 4096 || config.max_header_bytes < 4096 {
             return Err("header and cluster limits must be at least 4096 bytes".into());
         }
-        let path = journal.directory().join(file_name);
+        validate_archive_file_name(file_name)?;
         let existing = journal.archive_stream(stream)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        if let Some(owner) = journal.archive_stream_by_file(file_name)?
+            && owner != stream
+        {
+            return Err(
+                format!("archive file '{file_name}' is already owned by stream '{owner}'").into(),
+            );
+        }
+        let path = journal.directory().join(file_name);
 
-        let (state, layout, audio_state, next_job_index, committed_archive_ns) = match existing {
-            Some(state) => {
-                if state.file_name != file_name {
-                    return Err("archive stream file name mismatch".into());
-                }
-                let actual_len = file.metadata()?.len();
-                if actual_len < state.committed_bytes {
-                    return Err(format!(
-                        "archive file shorter than committed checkpoint ({actual_len} < {})",
-                        state.committed_bytes
+        let (file, created_uncommitted, state, layout, audio_state, next_job_index, committed_ns) =
+            match existing {
+                Some(state) => {
+                    if state.file_name != file_name {
+                        return Err("archive stream file name mismatch".into());
+                    }
+                    // Preserve the original header reservation from the committed checkpoint
+                    // so reopening with a larger config cannot overwrite Tracks or Clusters.
+                    config.reserved_bytes = state.reserved_bytes;
+                    let file = open_and_verify_existing_stream(journal, stream, &path, &state)?;
+                    let layout: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
+                    let audio_state: BTreeMap<u64, AudioTrackContinuity> =
+                        serde_json::from_str(&state.audio_state_json)?;
+                    let jobs = journal.archive_jobs(stream)?;
+                    let next_job_index = jobs.last().map_or(0, |j| j.job_index + 1);
+                    let committed_archive_ns: i128 = jobs
+                        .iter()
+                        .map(|j| i128::from(j.source_end_us - j.source_start_us) * 1000)
+                        .sum();
+                    (
+                        file,
+                        false,
+                        Some(state),
+                        Some(layout),
+                        audio_state,
+                        next_job_index,
+                        committed_archive_ns,
                     )
-                    .into());
                 }
-                if !state.finalized && actual_len > state.committed_bytes {
-                    file.set_len(state.committed_bytes)?;
-                    file.sync_all()?;
+                None => {
+                    if path.symlink_metadata().is_ok() {
+                        return Err(format!(
+                            "unowned file already exists at archive destination '{file_name}'"
+                        )
+                        .into());
+                    }
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    (file, true, None, None, BTreeMap::new(), 0, 0)
                 }
-                // Verify committed Tracks bytes are still intact at tracks_offset.
-                let tracks_pos = state.segment_data_offset + state.tracks_offset;
-                file.seek(SeekFrom::Start(tracks_pos))?;
-                let header = ebml::read_header(&mut file)?
-                    .ok_or("missing Tracks element at committed checkpoint")?;
-                if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
-                    return Err("committed Tracks header does not match journal".into());
-                }
-                let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
-                file.read_exact(&mut disk_tracks)?;
-                if disk_tracks != state.tracks_ebml {
-                    return Err("committed Tracks payload does not match journal".into());
-                }
-                file.seek(SeekFrom::Start(state.committed_bytes))?;
-
-                let layout: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
-                let audio_state: BTreeMap<u64, AudioTrackContinuity> =
-                    serde_json::from_str(&state.audio_state_json)?;
-                let jobs = journal.archive_jobs(stream)?;
-                let next_job_index = jobs.last().map_or(0, |j| j.job_index + 1);
-                let committed_archive_ns: i128 = jobs
-                    .iter()
-                    .map(|j| i128::from(j.source_end_us - j.source_start_us) * 1000)
-                    .sum();
-                (
-                    Some(state),
-                    Some(layout),
-                    audio_state,
-                    next_job_index,
-                    committed_archive_ns,
-                )
-            }
-            None => {
-                // No committed jobs yet: discard any partial uncommitted bytes from a crashed job 0.
-                if file.metadata()?.len() > 0 {
-                    file.set_len(0)?;
-                    file.sync_all()?;
-                }
-                file.seek(SeekFrom::Start(0))?;
-                (None, None, BTreeMap::new(), 0, 0)
-            }
-        };
+            };
 
         Ok(Self {
+            writer_id: NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed),
             stream: stream.to_owned(),
             file_name: file_name.to_owned(),
             path,
             file,
+            created_uncommitted,
             config,
             state,
             layout,
             audio_state,
             next_job_index,
-            committed_archive_ns,
+            committed_archive_ns: committed_ns,
+            next_stage_token: 1,
+            pending_stage: None,
             stats: WriteStats::default(),
         })
     }
@@ -344,8 +500,16 @@ impl ArchiveWriter {
         &self.stream
     }
 
+    pub fn reserved_bytes(&self) -> u64 {
+        self.config.reserved_bytes
+    }
+
     pub fn committed_bytes(&self) -> u64 {
         self.state.as_ref().map_or(0, |s| s.committed_bytes)
+    }
+
+    pub fn has_pending_stage(&self) -> bool {
+        self.pending_stage.is_some()
     }
 
     pub fn stats(&self) -> WriteStats {
@@ -363,20 +527,42 @@ impl ArchiveWriter {
         let _ = self.file.sync_all();
     }
 
+    /// Discard any outstanding staged bytes (e.g. if a [`StagedJob`] handle was
+    /// dropped without calling [`Self::commit_staged`] or [`Self::abort_staged`]).
+    pub fn discard_pending_stage(&mut self) -> Result<()> {
+        if let Some(guard) = self.pending_stage.take() {
+            self.rollback_uncommitted();
+            rollback_companion_paths(&guard.companions);
+        }
+        Ok(())
+    }
+
     /// Stream bounded clusters from `reader` (e.g. FFmpeg stdout), validate
-    /// tracks, rebase timestamps, check independent starts & audio continuity,
-    /// flush bytes to disk, and return a `StagedJob` ready for SQLite commit.
-    ///
-    /// On any error, uncommitted bytes are truncated immediately so the archive
-    /// and source originals remain intact.
+    /// tracks, rebase timestamps, check independent starts, coverage & audio
+    /// continuity, flush bytes to disk, and return a [`StagedJob`] ready for
+    /// SQLite commit. Only one staged job may be active per writer at a time.
     pub fn stage_job_from_reader<R: Read>(
         &mut self,
         journal: &mut Journal,
         reader: R,
         job: &JobSpec,
     ) -> Result<StagedJob> {
+        if self.pending_stage.is_some() {
+            return Err(Box::new(ArchiveError::StagedJobPending));
+        }
         match self.stage_job_inner(journal, reader, job) {
-            Ok(staged) => Ok(staged),
+            Ok(staged) => {
+                let companions = staged
+                    .staged_companions
+                    .iter()
+                    .map(|c| (c.path.clone(), c.previous_len, c.created_new))
+                    .collect();
+                self.pending_stage = Some(PendingStageGuard {
+                    token: staged.token,
+                    companions,
+                });
+                Ok(staged)
+            }
             Err(err) => {
                 self.rollback_uncommitted();
                 Err(err)
@@ -450,11 +636,14 @@ impl ArchiveWriter {
             .keys()
             .map(|&tn| (tn, self.next_job_index > 0))
             .collect();
+        let mut audio_kept_this_job: HashMap<u64, u64> = HashMap::new();
         let mut dropped_duplicate_audio = 0u64;
 
         let mut local_origin_ticks: Option<i64> = None;
         let mut first_video_checked = false;
+        let mut video_frame_count = 0u64;
         let mut max_video_pts_ticks: Option<i64> = None;
+        let mut last_video_block_dur_ticks: Option<i64> = None;
         let mut job_byte_start: Option<u64> = None;
         let mut cluster_count = 0u64;
         let mut job_cues: Vec<ArchiveCuePoint> = Vec::new();
@@ -632,6 +821,10 @@ impl ArchiveWriter {
                                     Ok(AudioDecision::Keep(ts)) => {
                                         comp.audio_at_cut
                                             .insert(route.remapped_track_number, false);
+                                        *comp
+                                            .audio_kept_this_job
+                                            .entry(route.remapped_track_number)
+                                            .or_insert(0) += 1;
                                         ts
                                     }
                                     Ok(AudioDecision::DropDuplicate) => {
@@ -682,9 +875,15 @@ impl ArchiveWriter {
                                         ),
                                     )));
                                 }
-                                max_video_pts_ticks = Some(
-                                    max_video_pts_ticks.map_or(archive_pts, |m| m.max(archive_pts)),
-                                );
+                                if Some(track.track_number) == primary_video_track {
+                                    video_frame_count += 1;
+                                    if max_video_pts_ticks.is_none_or(|m| archive_pts >= m) {
+                                        max_video_pts_ticks = Some(archive_pts);
+                                        if let Some(dur) = block.block_duration {
+                                            last_video_block_dur_ticks = Some(i64::try_from(dur)?);
+                                        }
+                                    }
+                                }
                                 archive_pts
                             }
                             TrackType::Audio => {
@@ -704,6 +903,9 @@ impl ArchiveWriter {
                                 ) {
                                     Ok(AudioDecision::Keep(ts)) => {
                                         audio_at_cut.insert(track.track_number, false);
+                                        *audio_kept_this_job
+                                            .entry(track.track_number)
+                                            .or_insert(0) += 1;
                                         ts
                                     }
                                     Ok(AudioDecision::DropDuplicate) => {
@@ -781,6 +983,7 @@ impl ArchiveWriter {
                                 .checked_sub(comp.segment_data_offset)
                                 .ok_or("companion cluster precedes Segment start")?;
                             comp.file.write_all(&cluster_bytes)?;
+                            comp.payload_bytes_written += cluster_bytes.len() as u64;
                             comp.cluster_count += 1;
                             for cue in cues {
                                 comp.cues.push(ArchiveCuePoint {
@@ -813,11 +1016,104 @@ impl ArchiveWriter {
             return Err("job wrote no cluster payload".into());
         }
 
-        // Flush media bytes to stable storage BEFORE any journal commit.
-        self.file.sync_all()?;
-
         let job_duration_ns = i128::from(job.source_span_us.end - job.source_span_us.start) * 1000;
         let next_committed_archive_ns = archive_origin_ns + job_duration_ns;
+        let archive_origin_ticks =
+            round_div_i128(archive_origin_ns, i128::from(timestamp_scale_ns));
+
+        // Verify observed media coverage against the requested source span before committing.
+        if let Some(video_track) = final_layout.primary_video() {
+            validate_video_coverage(
+                video_track,
+                video_frame_count,
+                archive_origin_ticks,
+                max_video_pts_ticks,
+                last_video_block_dur_ticks,
+                job_duration_ns,
+                timestamp_scale_ns,
+            )?;
+        }
+        validate_audio_coverage(
+            &final_layout,
+            &work_audio,
+            &audio_kept_this_job,
+            next_committed_archive_ns,
+            self.config.audio_gap_tolerance_ns,
+        )?;
+
+        // Verify coverage and flush companion files; include companion bytes in WriteStats.
+        let mut staged_companions = Vec::new();
+        for mut comp in companion_states {
+            validate_audio_coverage(
+                &comp.layout,
+                &comp.audio_state,
+                &comp.audio_kept_this_job,
+                comp.archive_origin_ns + job_duration_ns,
+                self.config.audio_gap_tolerance_ns,
+            )?;
+            if comp.cluster_count == 0 {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "late companion stream '{}' produced no clusters",
+                    comp.stream
+                ))));
+            }
+            comp.file.sync_all()?;
+            let comp_end = comp.file.stream_position()?;
+            let comp_start_ticks = u64::try_from(
+                round_div_i128(comp.archive_origin_ns, i128::from(timestamp_scale_ns)).max(0),
+            )?;
+            let comp_end_ticks = u64::try_from(
+                round_div_i128(
+                    comp.archive_origin_ns + job_duration_ns,
+                    i128::from(timestamp_scale_ns),
+                )
+                .max(i64::try_from(comp_start_ticks)? + 1),
+            )?;
+            write_stats.header_bytes_written += comp.header_bytes_written;
+            write_stats.payload_bytes_written += comp.payload_bytes_written;
+
+            let comp_state = ArchiveStreamState {
+                stream: comp.stream.clone(),
+                file_name: comp.file_name.clone(),
+                segment_data_offset: comp.segment_data_offset,
+                reserved_bytes: comp.reserved_bytes,
+                tracks_offset: comp.tracks_offset,
+                timestamp_scale_ns,
+                origin_broadcast_us: comp.origin_broadcast_us,
+                committed_bytes: comp_end,
+                committed_end_us: job.source_span_us.end,
+                tracks_ebml: std::mem::take(&mut comp.tracks_ebml),
+                track_layout_json: serde_json::to_string(&comp.layout)?,
+                audio_state_json: serde_json::to_string(&comp.audio_state)?,
+                finalized: false,
+            };
+            let comp_job = ArchiveJobRecord {
+                stream: comp.stream.clone(),
+                job_index: comp.next_job_index,
+                source_start_us: job.source_span_us.start,
+                source_end_us: job.source_span_us.end,
+                archive_start_ticks: comp_start_ticks,
+                archive_end_ticks: comp_end_ticks,
+                byte_start: comp.job_byte_start.unwrap(),
+                byte_end: comp_end,
+                cluster_count: comp.cluster_count,
+                source_fragments: job.source_fragments.clone(),
+            };
+            comp.disarm_rollback = true;
+            staged_companions.push(StagedCompanion {
+                path: comp.path.clone(),
+                previous_len: comp.previous_len,
+                created_new: comp.created_new,
+                stream_state: comp_state,
+                job_record: comp_job,
+                cues: std::mem::take(&mut comp.cues),
+                dropped_duplicate_audio_packets: comp.dropped_duplicate_audio,
+            });
+        }
+
+        // Flush main media bytes to stable storage BEFORE any journal commit.
+        self.file.sync_all()?;
+
         let archive_start_ticks = u64::try_from(
             round_div_i128(archive_origin_ns, i128::from(timestamp_scale_ns)).max(0),
         )?;
@@ -854,64 +1150,14 @@ impl ArchiveWriter {
             source_fragments: job.source_fragments.clone(),
         };
 
-        // Flush companion files and build their commit records.
-        let mut staged_companions = Vec::new();
-        for mut comp in companion_states {
-            if comp.cluster_count == 0 {
-                // Drop guard truncates untouched companion back to previous_len.
-                continue;
-            }
-            comp.file.sync_all()?;
-            let comp_end = comp.file.stream_position()?;
-            let comp_start_ticks = u64::try_from(
-                round_div_i128(comp.archive_origin_ns, i128::from(timestamp_scale_ns)).max(0),
-            )?;
-            let comp_end_ticks = u64::try_from(
-                round_div_i128(
-                    comp.archive_origin_ns + job_duration_ns,
-                    i128::from(timestamp_scale_ns),
-                )
-                .max(i64::try_from(comp_start_ticks)? + 1),
-            )?;
-            let comp_state = ArchiveStreamState {
-                stream: comp.stream.clone(),
-                file_name: comp.file_name.clone(),
-                segment_data_offset: comp.segment_data_offset,
-                reserved_bytes: self.config.reserved_bytes,
-                tracks_offset: comp.tracks_offset,
-                timestamp_scale_ns,
-                origin_broadcast_us: comp.origin_broadcast_us,
-                committed_bytes: comp_end,
-                committed_end_us: job.source_span_us.end,
-                tracks_ebml: std::mem::take(&mut comp.tracks_ebml),
-                track_layout_json: serde_json::to_string(&comp.layout)?,
-                audio_state_json: serde_json::to_string(&comp.audio_state)?,
-                finalized: false,
-            };
-            let comp_job = ArchiveJobRecord {
-                stream: comp.stream.clone(),
-                job_index: comp.next_job_index,
-                source_start_us: job.source_span_us.start,
-                source_end_us: job.source_span_us.end,
-                archive_start_ticks: comp_start_ticks,
-                archive_end_ticks: comp_end_ticks,
-                byte_start: comp.job_byte_start.unwrap(),
-                byte_end: comp_end,
-                cluster_count: comp.cluster_count,
-                source_fragments: job.source_fragments.clone(),
-            };
-            comp.disarm_rollback = true;
-            staged_companions.push(StagedCompanion {
-                path: comp.path.clone(),
-                previous_len: comp.previous_len,
-                stream_state: comp_state,
-                job_record: comp_job,
-                cues: std::mem::take(&mut comp.cues),
-                dropped_duplicate_audio_packets: comp.dropped_duplicate_audio,
-            });
-        }
+        let token = self.next_stage_token;
+        self.next_stage_token = self.next_stage_token.wrapping_add(1).max(1);
 
         Ok(StagedJob {
+            writer_id: self.writer_id,
+            token,
+            expected_committed_bytes: self.committed_bytes(),
+            expected_job_index: self.next_job_index,
             stream_state,
             job_record,
             cues: job_cues,
@@ -923,12 +1169,27 @@ impl ArchiveWriter {
         })
     }
 
-    /// Atomically commit a flushed `StagedJob` (and any companion commits) to the journal.
+    fn verify_staged_handle(&self, staged: &StagedJob) -> Result<()> {
+        let active_token = self.pending_stage.as_ref().map(|g| g.token);
+        if staged.writer_id != self.writer_id
+            || active_token != Some(staged.token)
+            || staged.expected_committed_bytes != self.committed_bytes()
+            || staged.expected_job_index != self.next_job_index
+        {
+            return Err(Box::new(ArchiveError::StagedJobMismatch));
+        }
+        Ok(())
+    }
+
+    /// Atomically commit a flushed [`StagedJob`] (and any companion commits) to the journal.
     pub fn commit_staged(
         &mut self,
         journal: &mut Journal,
         staged: StagedJob,
     ) -> Result<CommitOutcome> {
+        self.verify_staged_handle(&staged)?;
+        let guard = self.pending_stage.take().unwrap();
+
         let mut batch: Vec<(&ArchiveStreamState, &ArchiveJobRecord, &[ArchiveCuePoint])> =
             Vec::with_capacity(1 + staged.staged_companions.len());
         batch.push((&staged.stream_state, &staged.job_record, &staged.cues));
@@ -937,16 +1198,12 @@ impl ArchiveWriter {
         }
         if let Err(err) = journal.commit_archive_batch(&batch) {
             self.rollback_uncommitted();
-            for comp in &staged.staged_companions {
-                if let Ok(file) = OpenOptions::new().write(true).open(&comp.path) {
-                    let _ = file.set_len(comp.previous_len);
-                    let _ = file.sync_all();
-                }
-            }
+            rollback_companion_paths(&guard.companions);
             return Err(err);
         }
 
         let layout: TrackLayout = serde_json::from_str(&staged.stream_state.track_layout_json)?;
+        self.created_uncommitted = false;
         self.state = Some(staged.stream_state);
         self.layout = Some(layout);
         self.audio_state = staged.next_audio_state;
@@ -984,13 +1241,10 @@ impl ArchiveWriter {
 
     /// Discard a staged job and truncate uncommitted tail bytes back to the last checkpoint.
     pub fn abort_staged(&mut self, staged: StagedJob) -> Result<()> {
+        self.verify_staged_handle(&staged)?;
+        let guard = self.pending_stage.take().unwrap();
         self.rollback_uncommitted();
-        for comp in &staged.staged_companions {
-            if let Ok(file) = OpenOptions::new().write(true).open(&comp.path) {
-                let _ = file.set_len(comp.previous_len);
-                let _ = file.sync_all();
-            }
-        }
+        rollback_companion_paths(&guard.companions);
         Ok(())
     }
 
@@ -1055,6 +1309,9 @@ impl ArchiveWriter {
         journal: &mut Journal,
         options: &FinalizeOptions,
     ) -> Result<FinalizeReport> {
+        if self.pending_stage.is_some() {
+            return Err(Box::new(ArchiveError::StagedJobPending));
+        }
         let state = self
             .state
             .clone()
@@ -1205,6 +1462,92 @@ impl ArchiveWriter {
     }
 }
 
+fn validate_video_coverage(
+    video_track: &TrackConfig,
+    frame_count: u64,
+    archive_origin_ticks: i64,
+    max_video_pts_ticks: Option<i64>,
+    last_block_dur_ticks: Option<i64>,
+    job_duration_ns: i128,
+    timestamp_scale_ns: u64,
+) -> Result<()> {
+    let Some(max_pts) = max_video_pts_ticks else {
+        return Err(Box::new(ArchiveError::IncompleteCoverage(
+            "video track produced no frames".into(),
+        )));
+    };
+    let span_ticks = max_pts - archive_origin_ticks;
+    let expected_ticks = round_div_i128(job_duration_ns, i128::from(timestamp_scale_ns));
+    let frame_dur_ticks = last_block_dur_ticks
+        .or_else(|| {
+            video_track
+                .default_duration_ns
+                .map(|d| round_div_i128(i128::from(d), i128::from(timestamp_scale_ns)).max(1))
+        })
+        .or_else(|| {
+            (frame_count >= 2 && span_ticks > 0)
+                .then(|| round_div_i128(i128::from(span_ticks), i128::from(frame_count - 1)).max(1))
+        })
+        .unwrap_or(0);
+    let covered_ticks = span_ticks + frame_dur_ticks;
+    let shortfall_slack = (frame_dur_ticks * 2).max(2);
+    let overshoot_slack = (frame_dur_ticks * 2).max(100);
+    if covered_ticks + shortfall_slack < expected_ticks {
+        return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+            "video track {} covers only {covered_ticks} ticks of requested {expected_ticks}-tick span",
+            video_track.track_number
+        ))));
+    }
+    if covered_ticks > expected_ticks + overshoot_slack {
+        return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+            "video track {} covers {covered_ticks} ticks, exceeding requested {expected_ticks}-tick span",
+            video_track.track_number
+        ))));
+    }
+    Ok(())
+}
+
+fn validate_audio_coverage(
+    layout: &TrackLayout,
+    audio_state: &BTreeMap<u64, AudioTrackContinuity>,
+    kept_this_job: &HashMap<u64, u64>,
+    expected_end_ns: i128,
+    gap_tolerance_ns: i64,
+) -> Result<()> {
+    let expected_end = i64::try_from(expected_end_ns).map_err(|_| "archive end overflow")?;
+    for audio in layout.audio_tracks() {
+        let kept = *kept_this_job.get(&audio.track_number).unwrap_or(&0);
+        if kept == 0 {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "declared audio track {} received zero packets in job",
+                audio.track_number
+            ))));
+        }
+        if let Some(cont) = audio_state.get(&audio.track_number)
+            && let Some(next_ns) = cont.expected_next_ns
+        {
+            let presented_end_ns = next_ns
+                .checked_add(i64::try_from(audio.codec_delay_ns)?)
+                .ok_or("audio end timestamp overflow")?;
+            let frame_margin_ns = audio
+                .default_duration_ns
+                .and_then(|d| i64::try_from(d).ok())
+                .unwrap_or(25_000_000)
+                .max(25_000_000)
+                + gap_tolerance_ns;
+            if presented_end_ns + frame_margin_ns < expected_end {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "audio track {} ends at {} ms, short of requested {} ms",
+                    audio.track_number,
+                    presented_end_ns / 1_000_000,
+                    expected_end / 1_000_000
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct InitialHeaderInfo {
     segment_data_offset: u64,
     tracks_offset: u64,
@@ -1222,6 +1565,32 @@ fn deterministic_segment_uid(stream: &str, tracks_ebml: &[u8]) -> [u8; 16] {
     uid
 }
 
+fn build_growing_front_region(
+    reserved_bytes: u64,
+    tracks_offset: u64,
+    timestamp_scale_ns: u64,
+) -> Result<Vec<u8>> {
+    let info_elem = encode_info(timestamp_scale_ns, None, None, None)?;
+    let info_rel = reserved_bytes
+        .checked_sub(info_elem.len() as u64)
+        .ok_or("reserved_bytes too small for preliminary Info")?;
+    let seekhead_elem = encode_seekhead(&[(id::INFO, info_rel), (id::TRACKS, tracks_offset)])?;
+    let void_len = info_rel
+        .checked_sub(seekhead_elem.len() as u64)
+        .filter(|&v| v >= 2)
+        .ok_or("reserved_bytes too small for preliminary SeekHead + Void + Info")?;
+    let void_elem = void_element(void_len)?;
+
+    let mut front = Vec::with_capacity(usize::try_from(reserved_bytes)?);
+    front.extend_from_slice(&seekhead_elem);
+    front.extend_from_slice(&void_elem);
+    front.extend_from_slice(&info_elem);
+    if front.len() as u64 != reserved_bytes {
+        return Err("growing front header size mismatch".into());
+    }
+    Ok(front)
+}
+
 /// Write EBML header + unknown-size Segment + preliminary SeekHead/Void/Info
 /// inside `reserved_bytes` + Tracks so even the growing MKV is valid Matroska.
 fn write_initial_header(
@@ -1236,20 +1605,8 @@ fn write_initial_header(
     file.write_all(&UNKNOWN_SEGMENT_HEADER)?;
     let segment_data_offset = file.stream_position()?;
 
-    let info_elem = encode_info(timestamp_scale_ns, None, None, None)?;
-    let info_rel = reserved_bytes
-        .checked_sub(info_elem.len() as u64)
-        .ok_or("reserved_bytes too small for preliminary Info")?;
-    let seekhead_elem = encode_seekhead(&[(id::INFO, info_rel), (id::TRACKS, reserved_bytes)])?;
-    let void_len = info_rel
-        .checked_sub(seekhead_elem.len() as u64)
-        .filter(|&v| v >= 2)
-        .ok_or("reserved_bytes too small for preliminary SeekHead + Void + Info")?;
-    let void_elem = void_element(void_len)?;
-
-    file.write_all(&seekhead_elem)?;
-    file.write_all(&void_elem)?;
-    file.write_all(&info_elem)?;
+    let front = build_growing_front_region(reserved_bytes, reserved_bytes, timestamp_scale_ns)?;
+    file.write_all(&front)?;
 
     let tracks_pos = file.stream_position()?;
     let tracks_offset = tracks_pos - segment_data_offset;
@@ -1336,7 +1693,9 @@ struct CompanionStaging {
     path: PathBuf,
     file: File,
     previous_len: u64,
+    created_new: bool,
     segment_data_offset: u64,
+    reserved_bytes: u64,
     tracks_offset: u64,
     origin_broadcast_us: i64,
     archive_origin_ns: i128,
@@ -1344,26 +1703,33 @@ struct CompanionStaging {
     layout: TrackLayout,
     audio_state: BTreeMap<u64, AudioTrackContinuity>,
     audio_at_cut: HashMap<u64, bool>,
+    audio_kept_this_job: HashMap<u64, u64>,
     next_job_index: u64,
     job_byte_start: Option<u64>,
     cluster_count: u64,
     cues: Vec<ArchiveCuePoint>,
     dropped_duplicate_audio: u64,
+    header_bytes_written: u64,
+    payload_bytes_written: u64,
     disarm_rollback: bool,
 }
 
 impl Drop for CompanionStaging {
     fn drop(&mut self) {
         if !self.disarm_rollback {
-            let _ = self.file.set_len(self.previous_len);
-            let _ = self.file.sync_all();
+            if self.created_new {
+                let _ = fs::remove_file(&self.path);
+            } else {
+                let _ = self.file.set_len(self.previous_len);
+                let _ = self.file.sync_all();
+            }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_companions(
-    journal: &Journal,
+    journal: &mut Journal,
     raw_ebml: &[u8],
     timestamp_scale_ns: u64,
     reserved_bytes: u64,
@@ -1375,22 +1741,27 @@ fn prepare_companions(
     for track in extra_tracks {
         let stream = track.companion_key();
         let file_name = format!("{stream}.mkv");
+        validate_archive_file_name(&file_name)?;
+        if let Some(owner) = journal.archive_stream_by_file(&file_name)?
+            && owner != stream
+        {
+            return Err(format!(
+                "companion file '{file_name}' is already owned by stream '{owner}'"
+            )
+            .into());
+        }
         let path = journal.directory().join(&file_name);
         let comp_tracks_ebml = build_companion_tracks_body(std::slice::from_ref(track))?;
         let comp_layout = parse_tracks(&comp_tracks_ebml)?;
         let existing = journal.archive_stream(&stream)?;
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-
         let staging = match existing {
             Some(state) => {
                 if state.finalized {
                     return Err(Box::new(ArchiveError::AlreadyFinalized));
+                }
+                if state.file_name != file_name {
+                    return Err("companion stream file name mismatch".into());
                 }
                 let locked: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
                 if compare_tracks(&locked, &comp_layout) != TrackMatch::Exact {
@@ -1399,11 +1770,7 @@ fn prepare_companions(
                         track.track_number
                     ))));
                 }
-                if file.metadata()?.len() > state.committed_bytes {
-                    file.set_len(state.committed_bytes)?;
-                    file.sync_all()?;
-                }
-                file.seek(SeekFrom::Start(state.committed_bytes))?;
+                let file = open_and_verify_existing_stream(journal, &stream, &path, &state)?;
                 let audio_state: BTreeMap<u64, AudioTrackContinuity> =
                     serde_json::from_str(&state.audio_state_json)?;
                 let audio_at_cut = audio_state.keys().map(|&k| (k, true)).collect();
@@ -1419,7 +1786,9 @@ fn prepare_companions(
                     path,
                     file,
                     previous_len: state.committed_bytes,
+                    created_new: false,
                     segment_data_offset: state.segment_data_offset,
+                    reserved_bytes: state.reserved_bytes,
                     tracks_offset: state.tracks_offset,
                     origin_broadcast_us: state.origin_broadcast_us,
                     archive_origin_ns,
@@ -1427,19 +1796,29 @@ fn prepare_companions(
                     layout: locked,
                     audio_state,
                     audio_at_cut,
+                    audio_kept_this_job: HashMap::new(),
                     next_job_index,
                     job_byte_start: None,
                     cluster_count: 0,
                     cues: Vec::new(),
                     dropped_duplicate_audio: 0,
+                    header_bytes_written: 0,
+                    payload_bytes_written: 0,
                     disarm_rollback: false,
                 }
             }
             None => {
-                if file.metadata()?.len() > 0 {
-                    file.set_len(0)?;
-                    file.sync_all()?;
+                if path.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "unowned file already exists at companion destination '{file_name}'"
+                    )
+                    .into());
                 }
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
                 let init = write_initial_header(
                     &mut file,
                     raw_ebml,
@@ -1459,7 +1838,9 @@ fn prepare_companions(
                     path,
                     file,
                     previous_len: 0,
+                    created_new: true,
                     segment_data_offset: init.segment_data_offset,
+                    reserved_bytes,
                     tracks_offset: init.tracks_offset,
                     origin_broadcast_us: job.source_span_us.start,
                     archive_origin_ns: 0,
@@ -1467,11 +1848,14 @@ fn prepare_companions(
                     layout: comp_layout,
                     audio_state,
                     audio_at_cut,
+                    audio_kept_this_job: HashMap::new(),
                     next_job_index: 0,
                     job_byte_start: None,
                     cluster_count: 0,
                     cues: Vec::new(),
                     dropped_duplicate_audio: 0,
+                    header_bytes_written: init.total_bytes,
+                    payload_bytes_written: 0,
                     disarm_rollback: false,
                 }
             }

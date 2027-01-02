@@ -92,12 +92,16 @@ pub struct ArchiveSnapshot {
     pub cues: Vec<ArchiveCuePoint>,
 }
 
-fn validate_file_name(name: &str) -> Result<()> {
+pub fn validate_archive_file_name(name: &str) -> Result<()> {
     validate_label(name)?;
-    if !name.ends_with(".mkv") || name.starts_with('.') {
+    if name.starts_with('.') || !name.ends_with(".mkv") || name.contains("..") {
         return Err("invalid archive file name".into());
     }
-    Ok(())
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err("invalid archive file name".into()),
+    }
 }
 
 fn read_stream_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveStreamState> {
@@ -218,6 +222,18 @@ impl Journal {
             .optional()?)
     }
 
+    pub fn archive_stream_by_file(&self, file_name: &str) -> Result<Option<String>> {
+        validate_archive_file_name(file_name)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT stream FROM archive_streams WHERE file_name = ?1",
+                [file_name],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn archive_streams(&self) -> Result<Vec<ArchiveStreamState>> {
         query_streams(&self.db)
     }
@@ -283,14 +299,14 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (stream, job, cues) in entries {
             validate_label(&stream.stream)?;
-            validate_file_name(&stream.file_name)?;
+            validate_archive_file_name(&stream.file_name)?;
             if job.stream != stream.stream {
                 return Err("archive job stream mismatch".into());
             }
             for frag in &job.source_fragments {
                 validate_label(frag)?;
             }
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO archive_streams (
                     stream, file_name, segment_data_offset, reserved_bytes, tracks_offset,
                     timestamp_scale_ns, origin_broadcast_us, committed_bytes, committed_end_us,
@@ -303,7 +319,9 @@ impl Journal {
                  WHERE finalized = 0
                    AND file_name = excluded.file_name
                    AND segment_data_offset = excluded.segment_data_offset
+                   AND reserved_bytes = excluded.reserved_bytes
                    AND tracks_offset = excluded.tracks_offset
+                   AND timestamp_scale_ns = excluded.timestamp_scale_ns
                    AND tracks_ebml = excluded.tracks_ebml",
                 params![
                     stream.stream,
@@ -321,6 +339,9 @@ impl Journal {
                     i64::from(stream.finalized),
                 ],
             )?;
+            if changed != 1 {
+                return Err("archive stream finalized or checkpoint mismatch".into());
+            }
             let fragments_json = serde_json::to_string(&job.source_fragments)?;
             tx.execute(
                 "INSERT INTO archive_jobs (

@@ -5,7 +5,7 @@
 use std::{fs::File, io, os::unix::fs::MetadataExt, path::Path};
 
 use ephemera_api::storage::{Filesystem, Protection, Retention, StorageStatus, Usage};
-use ephemerad::recording::{BroadcastId, owned_sources, recording_usage};
+use ephemerad::recording::{BroadcastId, owned_recording, recording_usage};
 use jiff::Timestamp;
 
 use super::Storage;
@@ -188,30 +188,42 @@ fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
             .ok()
             .filter(|m| m.is_file() && m.nlink() == 1 && m.dev() == item.device)
     };
-    if regular(&directory.join("journal.sqlite3")).is_none()
-        || directory.read_dir().map_err(|_| foreign)?.any(|entry| {
-            !entry.is_ok_and(|e| e.file_name() == "journal.sqlite3" || e.file_name() == "source")
-        })
-    {
+    if regular(&directory.join("journal.sqlite3")).is_none() {
         return Err(foreign);
     }
     let identity = BroadcastId {
         platform: "kick".into(),
         id: id.clone(),
     };
-    let files = owned_sources(&directory, &identity, item.completed_utc_us.ok_or(foreign)?)
+    let owned = owned_recording(&directory, &identity, item.completed_utc_us.ok_or(foreign)?)
         .map_err(|_| foreign)?;
+    let mut archive_count = 0;
+    for entry in directory.read_dir().map_err(|_| foreign)? {
+        let entry = entry.map_err(|_| foreign)?;
+        let name = entry.file_name();
+        if name == "journal.sqlite3" || name == "source" {
+            continue;
+        }
+        let size = regular(&entry.path()).ok_or(foreign)?.len();
+        if owned.archives.get(name.to_str().ok_or(foreign)?) != Some(&size) {
+            return Err(foreign);
+        }
+        archive_count += 1;
+    }
+    if archive_count != owned.archives.len() {
+        return Err(foreign);
+    }
     let mut count = 0;
     for entry in source.read_dir().map_err(|_| foreign)? {
         let entry = entry.map_err(|_| foreign)?;
         let name = entry.file_name();
         let size = regular(&entry.path()).ok_or(foreign)?.len();
-        if files.get(name.to_str().ok_or(foreign)?) != Some(&size) {
+        if owned.sources.get(name.to_str().ok_or(foreign)?) != Some(&size) {
             return Err(foreign);
         }
         count += 1;
     }
-    if count != files.len() {
+    if count != owned.sources.len() {
         return Err(foreign);
     }
 
@@ -229,10 +241,13 @@ fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
     )
     .map_err(|_| failed)?;
     parent.sync_all().map_err(|_| failed)?;
-    for name in files.keys() {
+    for name in owned.sources.keys() {
         unlinkat(&readers, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
     }
     unlinkat(&writer, "source", AtFlags::REMOVEDIR).map_err(|_| failed)?;
+    for name in owned.archives.keys() {
+        unlinkat(&writer, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
+    }
     unlinkat(&writer, "journal.sqlite3", AtFlags::empty()).map_err(|_| failed)?;
     unlinkat(&parent, retired.as_str(), AtFlags::REMOVEDIR).map_err(|_| failed)?;
     parent.sync_all().map_err(|_| failed)

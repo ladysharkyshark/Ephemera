@@ -1,6 +1,16 @@
 use std::{collections::BTreeMap, path::Path};
 
-use super::{BroadcastId, Journal, Result, VERSION, connect, journal_version, reader, sources};
+use super::{
+    BroadcastId, Journal, Result, VERSION, archive::validate_archive_file_name, connect,
+    journal_version, reader, sources,
+};
+
+/// Exact filenames and byte sizes owned by a completed recording journal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedRecording {
+    pub sources: BTreeMap<String, u64>,
+    pub archives: BTreeMap<String, u64>,
+}
 
 /// Called under the directory lease after the last media and chat commits.
 pub fn finish_recording(directory: &Path, expected: &BroadcastId, utc_us: i64) -> Result<()> {
@@ -59,7 +69,7 @@ pub fn recording_usage(directory: &Path, expected: &BroadcastId) -> Result<(Opti
         let mut rows = streams.query([])?;
         while let Some(row) = rows.next()? {
             let name = row.get_ref(0)?.as_str()?;
-            if super::validate_label(name).is_ok() {
+            if validate_archive_file_name(name).is_ok() {
                 let path = directory.join(name);
                 if let Ok(meta) = path.symlink_metadata()
                     && meta.is_file()
@@ -73,16 +83,18 @@ pub fn recording_usage(directory: &Path, expected: &BroadcastId) -> Result<(Opti
 }
 
 /// Before retiring a whole recording, verify the decision still applies and
-/// obtain the exact filenames and sizes owned by this journal.
-pub fn owned_sources(
+/// obtain the exact source and archive filenames and sizes owned by this
+/// journal. Accepts compatible v5 and v6 schemas without migrating on disk.
+pub fn owned_recording(
     directory: &Path,
     expected: &BroadcastId,
     completed: i64,
-) -> Result<BTreeMap<String, u64>> {
+) -> Result<OwnedRecording> {
     let mut db = reader(directory)?;
     let tx = db.transaction()?;
     let recording = Journal::read_recording(&tx, expected)?;
-    if journal_version(&tx)? != VERSION
+    let version = journal_version(&tx)?;
+    if version < 5
         || tx.query_row(
             "SELECT completed_utc_us FROM recording WHERE singleton = 1",
             [],
@@ -92,7 +104,7 @@ pub fn owned_sources(
     {
         return Err("recording is unfinished or changed".into());
     }
-    let mut files = BTreeMap::new();
+    let mut sources_map = BTreeMap::new();
     let mut query = tx.prepare("SELECT track, start_us, bytes, ready FROM source_files")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -100,7 +112,41 @@ pub fn owned_sources(
             return Err("recording has unreconciled media".into());
         }
         let name = sources::file_name(row.get_ref(0)?.as_str()?, row.get(1)?)?;
-        files.insert(name, row.get::<_, i64>(2)?.try_into()?);
+        sources_map.insert(name, row.get::<_, i64>(2)?.try_into()?);
     }
-    Ok(files)
+
+    let mut archives_map = BTreeMap::new();
+    if version >= 6 {
+        let interrupted: bool = tx
+            .prepare(
+                "SELECT 1 FROM archive_header_journal
+                 WHERE phase IN ('tail_appended', 'header_patching')",
+            )?
+            .exists([])?;
+        if interrupted {
+            return Err("recording has unreconciled archive header".into());
+        }
+        let mut streams = tx.prepare("SELECT file_name, committed_bytes FROM archive_streams")?;
+        let mut srows = streams.query([])?;
+        while let Some(row) = srows.next()? {
+            let name = row.get::<_, String>(0)?;
+            validate_archive_file_name(&name)?;
+            let size: u64 = row.get::<_, i64>(1)?.try_into()?;
+            archives_map.insert(name, size);
+        }
+    }
+    Ok(OwnedRecording {
+        sources: sources_map,
+        archives: archives_map,
+    })
+}
+
+/// Before retiring a whole recording, verify the decision still applies and
+/// obtain the exact source filenames and sizes owned by this journal.
+pub fn owned_sources(
+    directory: &Path,
+    expected: &BroadcastId,
+    completed: i64,
+) -> Result<BTreeMap<String, u64>> {
+    Ok(owned_recording(directory, expected, completed)?.sources)
 }

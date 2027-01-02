@@ -16,11 +16,13 @@ use super::{
 };
 pub use archive::{
     ArchiveCuePoint, ArchiveHeaderJournal, ArchiveHeaderPhase, ArchiveJobRecord, ArchiveSnapshot,
-    ArchiveStreamState, archive_snapshot,
+    ArchiveStreamState, archive_snapshot, validate_archive_file_name,
 };
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
 pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
-pub use retention::{finish_recording, owned_sources, recording_usage};
+pub use retention::{
+    OwnedRecording, finish_recording, owned_recording, owned_sources, recording_usage,
+};
 pub use sources::{AudioFragment, SourceFragment};
 
 const VERSION: i64 = 6;
