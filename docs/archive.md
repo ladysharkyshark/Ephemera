@@ -81,8 +81,10 @@ Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
    companion rollback guards only after SQLite commits.
 5. `finalize` pre-validates all tail and front-header elements before
    writing to disk, truncates any stale bytes beyond `final_bytes` before
-   syncing, and rolls back to the growing checkpoint on I/O errors —
-   clearing the header recovery marker to `Idle` only if restoration,
+   syncing, and reads back the container layout, job boundaries, SeekHead
+   and cue targets before committing the finalized checkpoint. Validation or
+   I/O failure rolls back to the growing checkpoint, clearing the header
+   recovery marker to `Idle` only if restoration,
    truncation, and `sync_all()` all succeed. On restart after a crash or
    interrupted `HeaderPatching`, `ArchiveWriter` acquires the exclusive
    stream lock, revalidates ownership, intent, and checkpoint under the

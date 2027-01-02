@@ -499,24 +499,8 @@ fn open_and_verify_existing_stream(
         .into());
     }
 
-    // Header repair and tail truncation are destructive. Check the immutable
-    // Tracks element first, including during interrupted finalization.
-    let tracks_pos = state
-        .segment_data_offset
-        .checked_add(state.tracks_offset)
-        .ok_or("invalid Tracks offset")?;
-    file.seek(SeekFrom::Start(tracks_pos))?;
-    let header =
-        ebml::read_header(&mut *file)?.ok_or("missing Tracks element at committed checkpoint")?;
-    if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
-        return Err("committed Tracks header does not match journal".into());
-    }
-    let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
-    file.read_exact(&mut disk_tracks)?;
-    if file.stream_position()? > state.committed_bytes || disk_tracks != state.tracks_ebml {
-        return Err("committed Tracks payload does not match journal".into());
-    }
-
+    // Header repair and tail truncation are destructive.
+    verify_checkpoint_tracks(&mut file, &state)?;
     if !state.finalized {
         if let Some(hj) = journal.archive_header_journal(stream)? {
             match hj.phase {
@@ -560,6 +544,25 @@ fn open_and_verify_existing_stream(
 
     file.seek(SeekFrom::Start(state.committed_bytes))?;
     Ok((file, state))
+}
+
+fn verify_checkpoint_tracks(file: &mut File, state: &ArchiveStreamState) -> Result<()> {
+    let tracks_pos = state
+        .segment_data_offset
+        .checked_add(state.tracks_offset)
+        .ok_or("invalid Tracks offset")?;
+    file.seek(SeekFrom::Start(tracks_pos))?;
+    let header =
+        ebml::read_header(&mut *file)?.ok_or("missing Tracks element at committed checkpoint")?;
+    if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
+        return Err("committed Tracks header does not match journal".into());
+    }
+    let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
+    file.read_exact(&mut disk_tracks)?;
+    if file.stream_position()? > state.committed_bytes || disk_tracks != state.tracks_ebml {
+        return Err("committed Tracks payload does not match journal".into());
+    }
+    Ok(())
 }
 
 /// Restore the unknown-size Segment header and preliminary growing front region
@@ -1675,6 +1678,11 @@ impl ArchiveWriter {
             .checked_sub(UNKNOWN_SEGMENT_HEADER.len() as u64)
             .ok_or("invalid Segment header start")?;
 
+        if self.file.metadata()?.len() < tail_start {
+            return Err("archive shorter than committed checkpoint".into());
+        }
+        verify_checkpoint_tracks(&mut self.file, &state)?;
+
         // Execute disk & header-journal mutations; recover back to the growing
         // checkpoint on any error so failed finalizations never leave stale tail
         // bytes or a pending header journal blocking future appends.
@@ -1717,6 +1725,42 @@ impl ArchiveWriter {
             self.file.write_all(&seg_header)?;
             self.file.write_all(&front_patch)?;
             self.file.sync_all()?;
+
+            // Re-read the actual container and its seek/cue targets before
+            // publishing the finalized checkpoint. Skip encoded media payloads.
+            let verified = ebml::verify_mkv_file(&mut *self.file)?;
+            if verified.layout.file_len != final_bytes
+                || verified.layout.segment_data_offset != state.segment_data_offset
+                || verified.layout.segment_known_size != Some(segment_payload_len)
+                || verified.timestamp_scale_ns != state.timestamp_scale_ns
+                || verified.duration_ticks != Some(duration_ticks)
+                || verified.seekhead_entries != all_seeks
+                || verified.cue_count != cues.len()
+                || !verified.fixed_width_cue_positions
+            {
+                return Err("finalized Matroska layout does not match the archive plan".into());
+            }
+            let mut clusters = verified
+                .layout
+                .children
+                .iter()
+                .filter(|e| e.id == id::CLUSTER);
+            for job in &jobs {
+                let mut pos = job.byte_start;
+                for _ in 0..job.cluster_count {
+                    let cluster = clusters.next().ok_or("missing committed Cluster")?;
+                    if cluster.start != pos {
+                        return Err("Cluster offset does not match committed job".into());
+                    }
+                    pos = cluster.end();
+                }
+                if pos != job.byte_end {
+                    return Err("Cluster extent does not match committed job".into());
+                }
+            }
+            if clusters.next().is_some() || jobs.last().map(|j| j.byte_end) != Some(tail_start) {
+                return Err("unexpected Cluster count or final job boundary".into());
+            }
 
             journal.set_archive_header_journal(
                 &ArchiveHeaderJournal {
@@ -2584,6 +2628,51 @@ mod tests {
             committed_0,
             "stale intent recovery truncated a committed archive to zero"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_verifies_committed_clusters_and_cue_targets_before_publication() -> Result<()> {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), sample_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let job = writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(minimal_mkv_bytes()?),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["first".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let path = writer.path().to_owned();
+        let original = std::fs::read(&path)?;
+        let cluster = job.byte_range.start as usize;
+        let cue = journal.archive_cues(MAIN_STREAM)?.remove(0);
+        let header = ebml::read_header(&mut &original[cluster..])?.unwrap();
+        let block = cluster + (header.header_len + cue.relative_position) as usize;
+        drop(writer);
+
+        for offset in [cluster, block] {
+            let mut corrupt = original.clone();
+            corrupt[offset] = 0;
+            std::fs::write(&path, &corrupt)?;
+            let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+            assert!(
+                writer
+                    .finalize(&mut journal, &FinalizeOptions::default())
+                    .is_err()
+            );
+            assert!(!journal.archive_stream(MAIN_STREAM)?.unwrap().finalized);
+            assert_eq!(
+                journal.archive_header_journal(MAIN_STREAM)?.unwrap().phase,
+                ArchiveHeaderPhase::Idle
+            );
+            assert_eq!(std::fs::read(&path)?, corrupt);
+        }
+        std::fs::write(&path, original)?;
+        ArchiveWriter::open(&mut journal, ArchiveConfig::default())?
+            .finalize(&mut journal, &FinalizeOptions::default())?;
         Ok(())
     }
 

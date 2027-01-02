@@ -789,19 +789,26 @@ pub fn verify_mkv_file<R: Read + Seek>(r: &mut R) -> Result<MkvVerification> {
                             }
                         }
                         let cpos = cluster_pos.ok_or("CueTrackPositions missing cluster offset")?;
-                        let cluster = layout
+                        let index = layout
                             .children
-                            .iter()
-                            .find(|c| c.id == id::CLUSTER && c.segment_rel(data_start) == cpos)
-                            .ok_or("CueClusterPosition does not point to a Cluster")?;
+                            .binary_search_by_key(&cpos, |c| c.segment_rel(data_start))
+                            .map_err(|_| "CueClusterPosition does not point to a Segment child")?;
+                        let cluster = &layout.children[index];
+                        if cluster.id != id::CLUSTER {
+                            return Err("CueClusterPosition does not point to a Cluster".into());
+                        }
                         if let Some(rel) = rel_pos {
-                            let block_off = cluster.body_start() + rel;
-                            if block_off >= cluster.end() {
+                            if rel >= cluster.size {
                                 return Err("CueRelativePosition outside Cluster".into());
                             }
+                            let block_off = cluster.body_start() + rel;
                             r.seek(SeekFrom::Start(block_off))?;
                             let bh = read_header(r)?.ok_or("truncated cued block")?;
-                            if !matches!(bh.id, id::SIMPLE_BLOCK | id::BLOCK_GROUP) {
+                            if !matches!(bh.id, id::SIMPLE_BLOCK | id::BLOCK_GROUP)
+                                || bh.size.is_none_or(|size| {
+                                    bh.header_len + size > cluster.end() - block_off
+                                })
+                            {
                                 return Err("CueRelativePosition does not point to a block".into());
                             }
                         }
