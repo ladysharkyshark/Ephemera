@@ -1620,7 +1620,8 @@ impl ArchiveWriter {
             jobs.last().map_or(0.0, |j| j.archive_end_ticks as f64)
         };
 
-        let segment_uid = deterministic_segment_uid(&self.stream, &state.tracks_ebml);
+        let segment_uid =
+            deterministic_segment_uid(&self.recording, &self.stream, &state.tracks_ebml);
         let info_elem = encode_info(
             state.timestamp_scale_ns,
             Some(duration_ticks),
@@ -1989,10 +1990,18 @@ struct InitialHeaderInfo {
     total_bytes: u64,
 }
 
-fn deterministic_segment_uid(stream: &str, tracks_ebml: &[u8]) -> [u8; 16] {
+fn deterministic_segment_uid(recording: &Recording, stream: &str, tracks_ebml: &[u8]) -> [u8; 16] {
     let mut hasher = Sha256::new();
-    hasher.update(b"ephemera-segment-uid-v1:");
-    hasher.update(stream.as_bytes());
+    hasher.update(b"ephemera-segment-uid-v2:");
+    hasher.update(recording.capture_start_utc_us.to_be_bytes());
+    for field in [
+        recording.broadcast.platform.as_str(),
+        recording.broadcast.id.as_str(),
+        stream,
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
     hasher.update(tracks_ebml);
     let digest = hasher.finalize();
     let mut uid = [0u8; 16];
@@ -2397,6 +2406,16 @@ mod tests {
             platform_start_utc_us: 1_800_000_000_000_000,
             capture_start_utc_us: 1_800_000_000_000_000,
         }
+    }
+
+    #[test]
+    fn segment_uid_distinguishes_recordings_with_identical_tracks() {
+        let mut recording = sample_recording();
+        let uid = |rec: &Recording| deterministic_segment_uid(rec, "audio-2", b"same tracks");
+        let original = uid(&recording);
+        assert_eq!(original, uid(&recording.clone()));
+        recording.broadcast.id.push('2');
+        assert_ne!(original, uid(&recording));
     }
 
     fn minimal_mkv_bytes() -> Result<Vec<u8>> {
