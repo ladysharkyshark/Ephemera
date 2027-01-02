@@ -169,9 +169,11 @@ both qualities. The viewer reported no manual rewind and a possible pause.
 Request order cannot establish the displayed position.
 
 The public video list later contained the broadcast without a recording URL.
-The browser evidence establishes earlier material in this case. Availability
-across channels, snapshot updates and precise content matching remain open
-for [#21](https://github.com/ladysharkyshark/Ephemera/issues/21) and
+The browser evidence establishes earlier material in this case. See
+[live-to-VOD availability and matching](kick-vod.md) for the `#21` findings
+on the single-video `recording_url` endpoint, VOD batching lag, discontinuities,
+SCTE-35 midroll cues, `audio_only` deduplication, historical chat pagination,
+and content-matching confidence and refusal criteria for
 [#22](https://github.com/ladysharkyshark/Ephemera/issues/22).
 
 ## Authentication boundaries and reuse
