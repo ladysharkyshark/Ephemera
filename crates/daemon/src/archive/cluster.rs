@@ -465,8 +465,7 @@ impl AudioTrackContinuity {
         // an existing track, the first kept packet must cover this job.
         if self.packets_committed == 0 || (at_cut && allow_gap) {
             let max_lead_slack_ns = frame_dur_ns
-                .max(25_000_000)
-                .checked_add(tolerance_ns)
+                .checked_add(tolerance_ns.min(scale))
                 .ok_or("audio lead tolerance overflow")?;
             let max_allowed_ns = job_origin_ns
                 .checked_add(max_lead_slack_ns)

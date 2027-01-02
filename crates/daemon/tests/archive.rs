@@ -3383,6 +3383,46 @@ fn late_first_audio_packet_near_job_end_is_rejected() -> Result<()> {
 }
 
 #[test]
+fn short_pcm_packets_bound_both_edges_of_the_job() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let mut tracks = video_track_entry(1, Some(40_000_000))?;
+    tracks.extend(audio_track_entry(
+        2,
+        "A_PCM/INT/LIT",
+        48_000.0,
+        1,
+        Some(16),
+        None,
+        None,
+    )?);
+    let pcm = [0x55; 240 * 2]; // 5 ms per packet
+    for packets in [0..11, 5..16, 0..16] {
+        let complete = packets.len() == 16;
+        let mut blocks = vec![(1, 0, 0x80, &[1][..]), (1, 40, 0, &[2][..])];
+        blocks.extend(packets.map(|n| (2, n * 5, 0x80, &pcm[..])));
+        let stream = build_synthetic_mkv_with_payloads(&tracks, 0, &blocks)?;
+        let result = writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(stream),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["pcm".into()],
+                allow_gap_before: false,
+            },
+        );
+        if complete {
+            result?;
+        } else {
+            assert!(result.is_err());
+            assert!(journal.archive_jobs("main")?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result<()> {
     let dir = tempdir()?;
     let v_payload = [0xDEu8, 0xAD, 0xBE, 0xEF];

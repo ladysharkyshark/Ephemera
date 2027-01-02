@@ -2022,13 +2022,11 @@ fn validate_audio_coverage(
                 audio.track_number
             ))));
         }
-        let frame_margin_ns = audio
-            .default_duration_ns
-            .and_then(|d| i64::try_from(d).ok())
-            .unwrap_or(25_000_000)
-            .max(25_000_000)
-            + gap_tolerance_ns;
-        if presented_end_ns + i128::from(frame_margin_ns) < expected_end_ns {
+        // A cut may fall between packets. Base the allowance on the
+        // actual final packet after discard padding, plus tick rounding.
+        let packet_ns = (presented_end_ns - presented_start_ns).max(0);
+        let rounding_ns = i128::from(gap_tolerance_ns).min(i128::from(timestamp_scale_ns));
+        if presented_end_ns + packet_ns + rounding_ns < expected_end_ns {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "audio track {} ends at {} ms, short of requested {} ms",
                 audio.track_number,
