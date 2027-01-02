@@ -266,16 +266,11 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(owner) = tx
-            .query_row(
-                "SELECT stream FROM archive_streams WHERE file_name = ?1",
-                [file_name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            && owner != stream
+        if tx
+            .prepare("SELECT 1 FROM archive_streams WHERE stream = ?1 OR file_name = ?2")?
+            .exists(params![stream, file_name])?
         {
-            return Err("archive file is already owned by another stream".into());
+            return Err("archive stream or file already has a checkpoint".into());
         }
         if let Some(existing_file) = tx
             .query_row(

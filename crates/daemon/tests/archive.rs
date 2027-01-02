@@ -2035,13 +2035,41 @@ fn build_synthetic_block_groups_mkv(
 }
 
 #[test]
+fn intent_recovery_never_truncates_a_replacement_or_hard_link() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), test_recording())?;
+    let writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let path = writer.path().to_owned();
+    drop(writer);
+
+    let source = dir.path().join("source/original");
+    fs::write(&source, b"irreplaceable source")?;
+    let saved = dir.path().join("saved");
+    fs::rename(&path, &saved)?;
+    fs::hard_link(&source, &path)?;
+    assert!(ArchiveWriter::open(&mut journal, ArchiveConfig::default()).is_err());
+    assert_eq!(fs::read(&source)?, b"irreplaceable source");
+    fs::remove_file(&path)?;
+    fs::write(&path, b"unrelated file")?;
+    assert!(ArchiveWriter::open(&mut journal, ArchiveConfig::default()).is_err());
+    assert_eq!(fs::read(&path)?, b"unrelated file");
+
+    fs::rename(&saved, &path)?;
+    fs::write(&path, b"uncommitted")?;
+    fs::hard_link(&path, dir.path().join("second-name"))?;
+    assert!(ArchiveWriter::open(&mut journal, ArchiveConfig::default()).is_err());
+    assert_eq!(fs::read(&path)?, b"uncommitted");
+    Ok(())
+}
+
+#[test]
 fn pre_checkpoint_crash_recovers_main_and_companion_via_intent() -> Result<()> {
     let dir = tempdir()?;
     let rec_dir = dir.path().join("rec");
     let mut journal = Journal::create(&rec_dir, test_recording())?;
     let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
 
-    // 1. Simulate crash after create_new + partial writes BEFORE job 0 commits.
+    // 1. Simulate crash after publishing the locked inode + partial writes BEFORE job 0 commits.
     let writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
     assert_eq!(
         journal.archive_intent("main")?.as_deref(),
@@ -2086,7 +2114,12 @@ fn pre_checkpoint_crash_recovers_main_and_companion_via_intent() -> Result<()> {
     // 2. Simulate crash after companion intent + file creation before first companion commit.
     let comp_stream = "companion-video-2-und";
     let comp_file = "companion-video-2-und.mkv";
-    journal.record_archive_intent(comp_stream, comp_file)?;
+    drop(ArchiveWriter::open_stream(
+        &mut journal,
+        comp_stream,
+        comp_file,
+        ArchiveConfig::default(),
+    )?);
     fs::write(rec_dir.join(comp_file), b"crashed-companion-pre-checkpoint")?;
 
     let mut tracks_v1_v2 = tracks_v1.clone();

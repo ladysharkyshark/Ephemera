@@ -44,12 +44,16 @@ buffer.
 
 Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
 
-1. Before creating a new main or companion `.mkv`, `ArchiveWriter` persists
-   an ownership intent in `archive_intents`, creates the file exclusively
-   (`create_new`), acquires an exclusive OS file lock for the writer's
-   lifetime, and syncs the containing directory. Unrelated pre-existing
-   files are rejected without truncation, while our own pre-checkpoint
-   files recover cleanly on restart.
+1. Before claiming a stream, the writer shares the source directory lease
+   with readers. Retirement needs this lock exclusively. The writer locks
+   an unnamed inode, marks it with a `user.ephemera.archive` extended
+   attribute bound to the recording, stream, filename and inode, and syncs
+   it. After persisting the SQLite creation intent, it links the inode
+   into the recording directory without replacing any existing file and
+   syncs the directory. This requires Linux `O_TMPFILE` and user extended
+   attributes on the recording filesystem. Recovery rejects unmarked,
+   replaced and multiply linked files before truncation. A crash before
+   publication leaves no named file to clean up.
 2. `stage_job_from_reader`, `commit_staged`, and `finalize` verify that
    the passed `Journal` matches the recording identity and directory
    `(dev, ino)` that opened the writer (`ArchiveError::JournalMismatch`).

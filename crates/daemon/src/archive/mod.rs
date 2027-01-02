@@ -333,116 +333,110 @@ fn sync_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open or recover a brand-new (pre-first-checkpoint) archive file after
-/// persisting its ownership intent in SQLite. Refuses pre-existing unrelated
-/// files while recovering our own crashed pre-commit files cleanly.
+const INTENT_MARKER: &str = "user.ephemera.archive";
+
+// Bind the creation marker to this inode and recording. Copying the file
+// (including its xattrs) cannot transfer ownership to a replacement inode.
+fn intent_marker(journal: &Journal, stream: &str, name: &str, inode: u64) -> [u8; 32] {
+    let rec = journal.recording();
+    let mut hash = Sha256::new();
+    for field in [
+        rec.broadcast.platform.as_str(),
+        rec.broadcast.id.as_str(),
+        stream,
+        name,
+    ] {
+        hash.update(field.as_bytes());
+        hash.update([0]);
+    }
+    hash.update(rec.capture_start_utc_us.to_be_bytes());
+    hash.update(inode.to_be_bytes());
+    hash.finalize().into()
+}
+
+/// A filename reservation alone never authorizes truncation or deletion.
+fn lock_intent_file(
+    journal: &Journal,
+    stream: &str,
+    file_name: &str,
+    path: &Path,
+) -> Result<LockedFile> {
+    use rustix::fs::{Mode, OFlags, fgetxattr, open};
+
+    let raw = open(
+        path,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    let file = LockedFile::lock(raw.into(), stream)?;
+    let held = file.metadata()?;
+    let current = path.symlink_metadata()?;
+    let mut marker = [0u8; 32];
+    if !current.is_file()
+        || held.nlink() != 1
+        || (held.dev(), held.ino()) != (current.dev(), current.ino())
+        || fgetxattr(&*file, INTENT_MARKER, &mut marker[..])? != marker.len()
+        || marker != intent_marker(journal, stream, file_name, held.ino())
+    {
+        return Err(format!("unowned archive intent file '{file_name}'").into());
+    }
+    // Re-read the journal after locking so we never reset a new checkpoint.
+    if journal.archive_stream(stream)?.is_some()
+        || journal.archive_stream_by_file(file_name)?.is_some()
+        || journal.archive_intent(stream)?.as_deref() != Some(file_name)
+    {
+        return Err(format!("ownership of '{file_name}' changed before lock acquisition").into());
+    }
+    Ok(file)
+}
+
 fn open_or_create_intent_file(
     journal: &mut Journal,
     stream: &str,
     file_name: &str,
     path: &Path,
 ) -> Result<(LockedFile, bool)> {
-    if let Some(owner) = journal.archive_stream_by_file(file_name)?
-        && owner != stream
-    {
-        return Err(
-            format!("archive file '{file_name}' is already owned by stream '{owner}'").into(),
-        );
-    }
-    if let Some(owner) = journal.archive_intent_by_file(file_name)?
-        && owner != stream
-    {
-        return Err(format!(
-            "archive file '{file_name}' already has an ownership intent for stream '{owner}'"
-        )
-        .into());
-    }
+    use rustix::fs::{AtFlags, Mode, OFlags, XattrFlags, fsetxattr, linkat, openat};
 
-    match journal.archive_intent(stream)? {
-        Some(existing_file) => {
-            if existing_file != file_name {
-                return Err(format!(
-                    "archive stream '{stream}' already has an intent for '{existing_file}'"
-                )
-                .into());
-            }
-            match path.symlink_metadata() {
-                Ok(meta) => {
-                    if !meta.is_file() {
-                        return Err(format!(
-                            "archive path '{file_name}' for stream '{stream}' is not a regular file"
-                        )
-                        .into());
-                    }
-                    let raw = OpenOptions::new().read(true).write(true).open(path)?;
-                    let mut file = LockedFile::lock(raw, stream)?;
-                    let fmeta = file.metadata()?;
-                    let current = path.symlink_metadata()?;
-                    if !current.is_file()
-                        || (current.dev(), current.ino()) != (fmeta.dev(), fmeta.ino())
-                    {
-                        return Err(format!(
-                            "archive file '{file_name}' changed before lock was acquired"
-                        )
-                        .into());
-                    }
-                    // Revalidate ownership, intent, and checkpoint UNDER the held lock
-                    // before making any destructive change (such as truncating to 0).
-                    if journal.archive_stream(stream)?.is_some()
-                        || journal.archive_stream_by_file(file_name)?.is_some()
-                    {
-                        return Err(format!(
-                            "archive file '{file_name}' already has a committed checkpoint"
-                        )
-                        .into());
-                    }
-                    if journal.archive_intent(stream)?.as_deref() != Some(file_name)
-                        || journal.archive_intent_by_file(file_name)?.as_deref() != Some(stream)
-                    {
-                        return Err(format!(
-                            "archive intent for '{file_name}' changed before lock was acquired"
-                        )
-                        .into());
-                    }
-                    if fmeta.len() > 0 {
-                        file.set_len(0)?;
-                        file.sync_all()?;
-                    }
-                    file.seek(SeekFrom::Start(0))?;
-                    Ok((file, true))
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let raw = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(path)?;
-                    let file = LockedFile::lock(raw, stream)?;
-                    sync_directory(journal.directory())?;
-                    Ok((file, true))
-                }
-                Err(err) => Err(err.into()),
-            }
-        }
-        None => {
-            if path.symlink_metadata().is_ok() {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || journal.archive_intent(stream)?.as_deref() != Some(file_name)
+            {
                 return Err(format!(
                     "unowned file already exists at archive destination '{file_name}'"
                 )
                 .into());
             }
-            // Persist ownership intent BEFORE creating the file on disk.
-            journal.record_archive_intent(stream, file_name)?;
-            let raw = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            let file = LockedFile::lock(raw, stream)?;
-            sync_directory(journal.directory())?;
-            Ok((file, true))
+            let file = lock_intent_file(journal, stream, file_name, path)?;
+            if file.metadata()?.len() > 0 {
+                file.set_len(0)?;
+                file.sync_all()?;
+            }
+            return Ok((file, true));
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+
+    // Publish only a locked, durably marked inode. A crash before linkat
+    // discards the unnamed file and leaves no ambiguous destination.
+    let directory = File::open(journal.directory())?;
+    let raw = openat(
+        &directory,
+        ".",
+        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let file = LockedFile::lock(raw.into(), stream)?;
+    let marker = intent_marker(journal, stream, file_name, file.metadata()?.ino());
+    fsetxattr(&*file, INTENT_MARKER, &marker, XattrFlags::CREATE)?;
+    file.sync_all()?;
+    journal.record_archive_intent(stream, file_name)?;
+    linkat(&*file, "", &directory, file_name, AtFlags::EMPTY_PATH)?;
+    directory.sync_all()?;
+    Ok((file, true))
 }
 
 /// Open an existing journal-committed archive stream without creating it,
@@ -2575,7 +2569,11 @@ mod tests {
         drop(writer);
 
         // Simulate stale intent view racing with a committed stream on the same file.
-        journal.record_archive_intent("main", "archive.mkv")?;
+        assert!(
+            journal
+                .record_archive_intent("main", "archive.mkv")
+                .is_err()
+        );
         let res = open_or_create_intent_file(&mut journal, "main", "archive.mkv", &path);
         assert!(
             res.is_err(),
