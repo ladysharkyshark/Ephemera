@@ -26,7 +26,7 @@ Gst.init(None)
 ns = "urn:mpeg:dash:schema:mpd:2011"
 ET.register_namespace("", ns)
 step = 0.96
-ff = ["ffmpeg", "-v", "error"]
+ff = ["ffmpeg", "-nostdin", "-v", "error"]
 parser = argparse.ArgumentParser()
 parser.add_argument("--static", action="store_true")
 parser.add_argument(

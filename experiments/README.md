@@ -73,6 +73,25 @@ The [Nix measurements](nix-results.txt) used GStreamer 1.28.9, FFmpeg 9.1 and Ru
 
 On both GStreamer versions the explicit timeline case with eight initial segments ended at 144 of 360 frames. The final command in the playback list intentionally reproduces this failure and exits 1 on incomplete output. The constant-duration cases completed on both versions, with timing outliers. The archive check passed on both FFmpeg versions.
 
+## Multi-period DASH early EOS, variable GOPs, and stalls (#13)
+
+See [multi-period DASH playback findings](../docs/dash-playback.md) for the
+root-cause analysis of GStreamer 1.28.9's `gstmpdclient.c` bugs (Period
+duration carryover, `SegmentTimeline` `S@t == 0` `guint64` underflow at
+frame 144, and `S@t > 0` `segment_repeat_index` corruption on
+`Period@start > 0`), buffering watermark correlation, and the recommended DASH
+strategy for progressive AV1->H.264 archival playback (#18).
+
+Run the automated offline regression suite (covering AV1 MKV -> H.264 TS with
+B-frames and GOP jitter, single-period wild variable GOP `SegmentTimeline`,
+same-codec H.264->H.264 control, catch-up 1.5× -> 1×, `BUFFERING` handling,
+finalization, and FFmpeg interoperability):
+
+```sh
+nix develop --quiet --no-update-lock-file --command python3 -u experiments/dash_regression.py
+nix develop --quiet --no-update-lock-file --command ruff check experiments/dash_regression.py experiments/dvr.py
+```
+
 ## Kick discovery (#3)
 
 See [Kick discovery and source selection](../docs/kick.md) for the native
