@@ -461,6 +461,27 @@ impl AudioTrackContinuity {
         let frame_dur_ns = samples_to_ns(frame_samples, self.sample_rate);
         let digest: [u8; 32] = Sha256::digest(&block.payload).into();
 
+        // A broadcast gap precedes the rebased job. Even when re-anchoring
+        // an existing track, the first kept packet must cover this job.
+        if self.packets_committed == 0 || (at_cut && allow_gap) {
+            let max_lead_slack_ns = frame_dur_ns
+                .max(25_000_000)
+                .checked_add(tolerance_ns)
+                .ok_or("audio lead tolerance overflow")?;
+            let max_allowed_ns = job_origin_ns
+                .checked_add(max_lead_slack_ns)
+                .ok_or("audio start bound overflow")?;
+            if block_ns > max_allowed_ns {
+                return Err(format!(
+                    "audio track {} first packet starts too late ({} ms after job start {} ms)",
+                    self.track_number,
+                    (block_ns - job_origin_ns) / 1_000_000,
+                    job_origin_ns / 1_000_000
+                )
+                .into());
+            }
+        }
+
         // First audio packet ever written on this track: bound both leading
         // CodecDelay pre-roll and any missing leading audio after job start.
         if self.packets_committed == 0 {
@@ -470,22 +491,6 @@ impl AudioTrackContinuity {
                 return Err(format!(
                     "audio track {} starts before CodecDelay ({} ns < {} ns)",
                     self.track_number, block_ns, min_allowed_ns
-                )
-                .into());
-            }
-            let max_lead_slack_ns = frame_dur_ns
-                .max(25_000_000)
-                .checked_add(tolerance_ns)
-                .ok_or("audio lead tolerance overflow")?;
-            let max_allowed_ns = job_origin_ns
-                .checked_add(max_lead_slack_ns)
-                .ok_or("audio start bound overflow")?;
-            if block_ns > max_allowed_ns && !allow_gap {
-                return Err(format!(
-                    "audio track {} first packet starts too late ({} ms after job start {} ms)",
-                    self.track_number,
-                    (block_ns - job_origin_ns) / 1_000_000,
-                    job_origin_ns / 1_000_000
                 )
                 .into());
             }

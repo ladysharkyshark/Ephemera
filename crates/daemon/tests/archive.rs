@@ -3188,21 +3188,23 @@ fn late_first_audio_packet_near_job_end_is_rejected() -> Result<()> {
         )?;
         let mut job1_blocks = vblocks;
         job1_blocks.push((2, 980, 0x80)); // 980 ms leading gap on companion!
-        let err = writer
-            .commit_job_from_reader(
-                &mut journal,
-                Cursor::new(build_synthetic_mkv(&tracks_av, 0, &job1_blocks)?),
-                &JobSpec {
-                    source_span_us: 1_000_000..2_000_000,
-                    source_fragments: vec!["seg-1".into()],
-                    allow_gap_before: false,
-                },
-            )
-            .expect_err("companion audio starting at 980 ms in 1s job must be rejected");
-        assert!(matches!(
-            err.downcast_ref::<ArchiveError>(),
-            Some(ArchiveError::AudioContinuity(_))
-        ));
+        for start in [1_000_000, 3_000_000] {
+            let err = writer
+                .commit_job_from_reader(
+                    &mut journal,
+                    Cursor::new(build_synthetic_mkv(&tracks_av, 0, &job1_blocks)?),
+                    &JobSpec {
+                        source_span_us: start..start + 1_000_000,
+                        source_fragments: vec!["seg-1".into()],
+                        allow_gap_before: start > 1_000_000,
+                    },
+                )
+                .expect_err("companion audio starting at 980 ms in 1s job must be rejected");
+            assert!(matches!(
+                err.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::AudioContinuity(_))
+            ));
+        }
     }
     Ok(())
 }
