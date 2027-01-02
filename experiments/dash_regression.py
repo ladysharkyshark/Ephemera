@@ -718,13 +718,37 @@ def main() -> None:
         static_mpd = Path(d) / "static.mpd"
         static_mpd.write_bytes(make_single_period_mpd(p1["segs"], len(p1["segs"]), time.time() - 30))
         res = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(static_mpd), "-f", "null", "-"],
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-progress",
+                "pipe:1",
+                "-i",
+                str(static_mpd),
+                "-f",
+                "null",
+                "-",
+            ],
             check=False,
             capture_output=True,
             text=True,
         )
         assert res.returncode == 0 and not res.stderr.strip(), res.stderr
-        print("PASS [FFmpeg static SegmentTimeline interop]", flush=True)
+        decoded_frames = [
+            int(line.split("=", 1)[1])
+            for line in res.stdout.splitlines()
+            if line.startswith("frame=")
+        ]
+        assert decoded_frames and decoded_frames[-1] == sum(p1_wild), (
+            f"FFmpeg decoded {decoded_frames[-1] if decoded_frames else 0} frames, "
+            f"expected {sum(p1_wild)}"
+        )
+        print(
+            f"PASS [FFmpeg static SegmentTimeline interop] frames={decoded_frames[-1]}/{sum(p1_wild)}",
+            flush=True,
+        )
 
     # 3. Same-codec control (H.264 -> H.264, B-frames=2) catch-up
     with tempfile.TemporaryDirectory() as d:
