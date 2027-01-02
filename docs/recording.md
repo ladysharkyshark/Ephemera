@@ -60,16 +60,19 @@ revision it read. Compare revisions before mapping a page to playable time.
 [original schema](../crates/daemon/src/recording/schema.sql),
 [source tables](../crates/daemon/src/recording/sources.sql),
 [chat tables](../crates/daemon/src/recording/chat.sql),
-[playback migration](../crates/daemon/src/recording/playback.sql) and
-[retention migration](../crates/daemon/src/recording/retention.sql) use
-SQLite `user_version = 5` and full synchronous writes. Opening a matching
-v1 through v4 journal for recording adds missing schema elements in one
+[playback migration](../crates/daemon/src/recording/playback.sql),
+[retention migration](../crates/daemon/src/recording/retention.sql) and
+[archive migration](../crates/daemon/src/recording/archive.sql) use
+SQLite `user_version = 6` and full synchronous writes. Opening a matching
+v1 through v5 journal for recording adds missing schema elements in one
 transaction and preserves its clocks, intervals and revision. Version 4
 adds a channel label and an index for live playback refreshes. Existing
 recordings can lack a channel label until rediscovered. Browsing, reading
 chat and [playing source media](playback.md) leave older schemas intact.
 Version 5 adds the nullable completion clock used by [retention](storage.md)
 and an index of unpublished files. It leaves previous recordings unfinished.
+Version 6 adds the incremental [Matroska archive](archive.md) checkpoint,
+committed job byte-range, keyframe cue and header-mutation journal tables.
 Unknown versions are refused.
 
 The session holds the recording directory lock while checking stored

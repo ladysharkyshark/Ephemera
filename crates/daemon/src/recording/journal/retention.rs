@@ -54,6 +54,21 @@ pub fn recording_usage(directory: &Path, expected: &BroadcastId) -> Result<(Opti
             }
         }
     }
+    if version >= 6 {
+        let mut streams = tx.prepare("SELECT file_name FROM archive_streams")?;
+        let mut rows = streams.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(0)?.as_str()?;
+            if super::validate_label(name).is_ok() {
+                let path = directory.join(name);
+                if let Ok(meta) = path.symlink_metadata()
+                    && meta.is_file()
+                {
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
     Ok((completed, bytes))
 }
 

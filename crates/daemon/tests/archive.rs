@@ -1,0 +1,1356 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use ephemerad::archive::ebml::{
+    self, UNKNOWN_SEGMENT_HEADER, element_bytes, id, scan_mkv_file, uint_element, verify_mkv_file,
+};
+use ephemerad::archive::{
+    ArchiveConfig, ArchiveError, ArchiveWriter, AttachmentSpec, FinalizeOptions, JobSpec,
+    LateTrackPolicy,
+};
+use ephemerad::recording::{
+    BroadcastId, Journal, Recording, Result, archive_snapshot, recording_usage,
+};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+const START_UTC: i64 = 1_800_000_000_000_000;
+
+fn test_recording() -> Recording {
+    Recording {
+        broadcast: BroadcastId {
+            platform: "kick".into(),
+            id: "archive-test-1".into(),
+        },
+        platform_start_utc_us: START_UTC,
+        capture_start_utc_us: START_UTC,
+    }
+}
+
+/// Generate a continuous 48 kHz AAC ADTS stream and return `(adts_bytes, packet_boundaries)`.
+/// `packet_boundaries[k]..packet_boundaries[k+1]` is packet `k` (1024 samples).
+fn make_aac_adts(freq_hz: u32, channels: u32, duration_sec: u32) -> Result<(Vec<u8>, Vec<usize>)> {
+    let layout = if channels == 2 {
+        format!("sine=f={freq_hz}:r=48000:d={duration_sec},pan=stereo|c0=c0|c1=c0")
+    } else {
+        format!("sine=f={freq_hz}:r=48000:d={duration_sec}")
+    };
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", &layout, "-c:a", "aac", "-f", "adts", "-",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut slice = out.stdout.as_slice();
+    let mut bounds = vec![0usize];
+    while !slice.is_empty() {
+        assert_eq!(slice[0], 0xFF);
+        assert_eq!(slice[1] & 0xF0, 0xF0);
+        let size =
+            ((slice[3] as usize & 3) << 11) | ((slice[4] as usize) << 3) | (slice[5] as usize >> 5);
+        slice = &slice[size..];
+        bounds.push(out.stdout.len() - slice.len());
+    }
+    Ok((out.stdout, bounds))
+}
+
+/// Wrap a slice of ADTS packets into an M4A (with AudioSpecificConfig) so
+/// FFmpeg emits `CodecPrivate` before the streaming MKV header.
+fn wrap_adts_to_m4a(adts_slice: &[u8], out_path: &Path) -> Result<()> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "aac",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            out_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(adts_slice)?;
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+fn decode_pcm(input: &Path, audio_stream: usize) -> Result<Vec<u8>> {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            input.to_str().unwrap(),
+            "-map",
+            &format!("0:a:{audio_stream}"),
+            "-f",
+            "s16le",
+            "-",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "PCM decode failed for {}: {}",
+        input.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out.stdout)
+}
+
+fn probe_pts(input: &Path, stream_spec: &str, entry: &str) -> Result<Vec<i64>> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            stream_spec,
+            "-show_entries",
+            entry,
+            "-of",
+            "csv=p=0",
+            input.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut vals = Vec::new();
+    for line in std::str::from_utf8(&out.stdout)?.lines() {
+        if !line.trim().is_empty() {
+            vals.push(line.trim().parse::<i64>()?);
+        }
+    }
+    Ok(vals)
+}
+
+fn ffmpeg_svtav1_job_cmd(
+    start_frame: usize,
+    end_frame: usize,
+    total_sec: u32,
+    audio_inputs: &[(&Path, f64, Option<&str>)],
+    extra_output_args: &[&str],
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!(
+            "testsrc2=s=160x96:r=25:d={total_sec},trim=start_frame={start_frame}:end_frame={end_frame},setpts=PTS-STARTPTS"
+        ),
+    ]);
+    for (path, itsoffset, _) in audio_inputs {
+        if *itsoffset != 0.0 {
+            cmd.args(["-itsoffset", &format!("{itsoffset:.6}")]);
+        }
+        cmd.args(["-i", path.to_str().unwrap()]);
+    }
+    cmd.args(["-map", "0:v"]);
+    for (i, (_, _, lang)) in audio_inputs.iter().enumerate() {
+        cmd.args(["-map", &format!("{}:a:0", i + 1)]);
+        if let Some(code) = lang {
+            cmd.args([&format!("-metadata:s:a:{i}"), &format!("language={code}")]);
+        }
+    }
+    cmd.args([
+        "-c:a",
+        "copy",
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "12",
+        "-svtav1-params",
+        "lp=2",
+        "-flags",
+        "+global_header",
+        "-g",
+        "24",
+    ]);
+    cmd.args(extra_output_args);
+    cmd.args([
+        "-f",
+        "matroska",
+        "-avoid_negative_ts",
+        "disabled",
+        "-live",
+        "1",
+        "-write_crc32",
+        "0",
+        "-",
+    ]);
+    cmd
+}
+
+#[test]
+fn unaligned_cuts_duplicate_audio_avoidance_and_pcm_continuity() -> Result<()> {
+    let (adts, bounds) = make_aac_adts(621, 1, 6)?;
+    // Skip priming packet 0; use 281 packets (281 * 1024 / 48000 = 5.994667 s).
+    // Video is 3 jobs x 50 frames @ 25 fps = 2.000 s each (93.75 AAC packets per cut!).
+    assert!(bounds.len() > 282);
+
+    for inject_overlap_duplicate in [false, true] {
+        let dir = tempdir()?;
+        let rec_dir = dir.path().join("rec");
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&work_dir)?;
+
+        let ref_aac = work_dir.join("reference.aac");
+        fs::write(&ref_aac, &adts[bounds[1]..bounds[282]])?;
+        let ref_pcm = decode_pcm(&ref_aac, 0)?;
+        assert_eq!(ref_pcm.len(), 281 * 1024 * 2);
+
+        // Job 0: packets 0..94 (ends at 2.005333 s -> overhangs 2.000 s video cut by +5.333 ms)
+        // Job 1: packets 94..188 (or 93..188 with straddling duplicate at -16 ms!)
+        // Job 2: packets 188..281 (starts at +10.667 ms after 4.000 s video cut)
+        let ranges: [(usize, usize, f64); 3] = [
+            (0, 94, 0.0),
+            if inject_overlap_duplicate {
+                (93, 188, (93.0 * 1024.0 / 48000.0) - 2.0)
+            } else {
+                (94, 188, (94.0 * 1024.0 / 48000.0) - 2.0)
+            },
+            (188, 281, (188.0 * 1024.0 / 48000.0) - 4.0),
+        ];
+
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut job_payload_sum = 0u64;
+
+        for (i, &(pkt_start, pkt_end, audio_offset_s)) in ranges.iter().enumerate() {
+            let m4a = work_dir.join(format!("audio-{i}.m4a"));
+            wrap_adts_to_m4a(&adts[bounds[1 + pkt_start]..bounds[1 + pkt_end]], &m4a)?;
+            let mut cmd = ffmpeg_svtav1_job_cmd(
+                i * 50,
+                (i + 1) * 50,
+                6,
+                &[(&m4a, audio_offset_s, Some("eng"))],
+                &[],
+            );
+            let spec = JobSpec {
+                source_span_us: (i as i64 * 2_000_000)..((i as i64 + 1) * 2_000_000),
+                source_fragments: vec![format!("video-{i}"), format!("audio-{i}")],
+                allow_gap_before: false,
+            };
+            let outcome = writer.commit_job_from_command(&mut journal, &mut cmd, &spec)?;
+            assert_eq!(outcome.job_index, i as u64);
+            assert!(outcome.cluster_count >= 1);
+            assert!(outcome.cues_recorded >= 1);
+            job_payload_sum += outcome.stats.payload_bytes_written;
+            if inject_overlap_duplicate && i == 1 {
+                assert_eq!(outcome.dropped_duplicate_audio_packets, 1);
+            } else {
+                assert_eq!(outcome.dropped_duplicate_audio_packets, 0);
+            }
+        }
+
+        // Capture cluster offsets BEFORE finalization to prove clusters never move.
+        let pre_layout = scan_mkv_file(&mut File::open(writer.path())?)?;
+        let pre_clusters: Vec<u64> = pre_layout
+            .children
+            .iter()
+            .filter(|e| e.id == id::CLUSTER)
+            .map(|e| e.start)
+            .collect();
+        assert!(!pre_clusters.is_empty());
+
+        let pre_payload_written = writer.stats().payload_bytes_written;
+        assert_eq!(pre_payload_written, job_payload_sum);
+
+        let report = writer.finalize(
+            &mut journal,
+            &FinalizeOptions {
+                title: Some("Unaligned Cut Test".into()),
+                attachments: vec![AttachmentSpec {
+                    name: "metadata.json".into(),
+                    media_type: "application/json".into(),
+                    description: Some("Broadcast metadata".into()),
+                    data: br#"{"schema":1,"unaligned":true}"#.to_vec(),
+                }],
+                tags: vec![("TITLE".into(), "Unaligned Cut Test".into())],
+            },
+        )?;
+
+        // Finalization wrote ONLY the fixed front header + tail metadata, zero payload copies!
+        assert_eq!(writer.stats().payload_bytes_written, pre_payload_written);
+        assert_eq!(report.header_bytes_written, 4096 + 12);
+        assert!(report.tail_bytes_written > 0);
+        assert!(report.cues_count >= 3);
+
+        // Verify EBML structure, SeekHead, fixed 8-byte Cues, and invariant cluster offsets.
+        let verified = verify_mkv_file(&mut File::open(writer.path())?)?;
+        assert_eq!(verified.cluster_offsets, pre_clusters);
+        assert!(verified.fixed_width_cue_positions);
+        assert_eq!(verified.cue_count, report.cues_count);
+        assert_eq!(verified.attachment_names, vec!["metadata.json"]);
+        assert_eq!(verified.tag_count, 1);
+        assert_eq!(verified.duration_ticks, Some(6000.0));
+
+        // Verify journal records match committed file ranges and cues.
+        let snap = archive_snapshot(&rec_dir, &test_recording().broadcast)?;
+        assert_eq!(snap.streams.len(), 1);
+        assert!(snap.streams[0].finalized);
+        assert_eq!(snap.jobs.len(), 3);
+        assert_eq!(snap.cues.len(), report.cues_count);
+        assert_eq!(snap.jobs[0].source_fragments, vec!["video-0", "audio-0"]);
+
+        // Verify exact continuous video PTS, exact AAC packet PTS, and byte-for-byte PCM match!
+        let v_pts = probe_pts(writer.path(), "v:0", "frame=pts")?;
+        assert_eq!(v_pts, (0..150).map(|i| i * 40).collect::<Vec<_>>());
+        let a_pts = probe_pts(writer.path(), "a:0", "packet=pts")?;
+        assert_eq!(
+            a_pts,
+            (0..281).map(|i| (i * 64 + 1) / 3).collect::<Vec<_>>()
+        );
+        let actual_pcm = decode_pcm(writer.path(), 0)?;
+        assert_eq!(
+            actual_pcm, ref_pcm,
+            "decoded AAC PCM must match byte-for-byte"
+        );
+
+        // Verify cue-based random access seek and attachment extraction via FFmpeg.
+        let dumped = work_dir.join("extracted.json");
+        let seek_ok = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-xerror",
+                "-dump_attachment:t:0",
+                dumped.to_str().unwrap(),
+                "-ss",
+                "4.2",
+                "-i",
+                writer.path().to_str().unwrap(),
+                "-map",
+                "0:v",
+                "-f",
+                "null",
+                "-",
+            ])
+            .status()?;
+        assert!(seek_ok.success());
+        assert_eq!(fs::read(&dumped)?, br#"{"schema":1,"unaligned":true}"#);
+    }
+    Ok(())
+}
+
+#[test]
+fn multiple_audio_tracks_and_opus_codec_delay_pcm_continuity() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    // Track 1: Continuous stereo 48 kHz AAC (135 packets = 2.88 s, 45 per 960 ms job)
+    let (aac_adts, aac_bounds) = make_aac_adts(440, 2, 3)?;
+    let ref_aac = work_dir.join("ref_aac.aac");
+    fs::write(&ref_aac, &aac_adts[aac_bounds[1]..aac_bounds[136]])?;
+    let ref_aac_pcm = decode_pcm(&ref_aac, 0)?;
+
+    // Track 2: Continuous mono 48 kHz Opus with real CodecDelay (312 samples = 6.5 ms)
+    // and SeekPreRoll (80 ms). 3 x 960 ms = 2.88 s = 144 x 20 ms packets.
+    let ref_opus = work_dir.join("ref_opus.mkv");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:r=48000:d=2.88",
+            "-c:a",
+            "libopus",
+            "-f",
+            "matroska",
+            ref_opus.to_str().unwrap(),
+        ])
+        .status()?;
+    assert!(status.success());
+
+    // Extract the exact 144 Opus packet payloads & PTS from ref_opus.mkv so we can
+    // split cleanly into 3 x 48-packet (960 ms) MKV audio fragments preserving CodecDelay!
+    let mut ref_opus_stream =
+        ebml::EbmlStreamReader::new(File::open(&ref_opus)?, 1 << 20, 16 << 20);
+    let raw_ebml = ref_opus_stream.read_ebml_and_segment()?;
+    let mut buf = Vec::new();
+    let mut opus_tracks_raw = Vec::new();
+    let mut opus_blocks = Vec::new();
+    while let Some(elem) = ref_opus_stream.next_segment_child(&mut buf)? {
+        match elem {
+            ebml::SegmentElement::Tracks => opus_tracks_raw = buf.clone(),
+            ebml::SegmentElement::Cluster => {
+                let (_, blocks) = ephemerad::archive::cluster::parse_cluster(&buf)?;
+                opus_blocks.extend(blocks);
+            }
+            _ => {}
+        }
+    }
+    // Keep the first 144 full 20 ms packets (48 per 960 ms job) and write a clean reference
+    // from those exact 144 packets so both reference and archive contain identical Opus packets.
+    assert!(opus_blocks.len() >= 144);
+    opus_blocks.truncate(144);
+    let ref_opus_exact = work_dir.join("ref_opus_exact.mkv");
+    write_single_track_mkv(
+        &ref_opus_exact,
+        &raw_ebml,
+        &opus_tracks_raw,
+        &opus_blocks,
+        0,
+    )?;
+    let ref_opus_pcm = decode_pcm(&ref_opus_exact, 0)?;
+
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    for job in 0..3 {
+        let aac_m4a = work_dir.join(format!("aac-{job}.m4a"));
+        wrap_adts_to_m4a(
+            &aac_adts[aac_bounds[1 + 45 * job]..aac_bounds[46 + 45 * job]],
+            &aac_m4a,
+        )?;
+        let opus_part = work_dir.join(format!("opus-{job}.mkv"));
+        // Rebase each Opus slice's timestamps relative to this job's 960 ms start,
+        // keeping the -6.5 ms CodecDelay offset on every job (or continuous offset)!
+        let slice = &opus_blocks[job * 48..(job + 1) * 48];
+        write_single_track_mkv(
+            &opus_part,
+            &raw_ebml,
+            &opus_tracks_raw,
+            slice,
+            -(job as i64 * 960),
+        )?;
+
+        let mut cmd = ffmpeg_svtav1_job_cmd(
+            job * 24,
+            (job + 1) * 24,
+            3,
+            &[(&aac_m4a, 0.0, Some("eng")), (&opus_part, 0.0, Some("spa"))],
+            &[],
+        );
+        let spec = JobSpec {
+            source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+            source_fragments: vec![format!("seg-{job}")],
+            allow_gap_before: false,
+        };
+        let outcome = writer.commit_job_from_command(&mut journal, &mut cmd, &spec)?;
+        assert_eq!(outcome.dropped_duplicate_audio_packets, 0);
+    }
+
+    // Verify TrackLayout captured both audio tracks and Opus CodecDelay + SeekPreRoll.
+    let layout = writer.track_layout().unwrap();
+    assert_eq!(layout.tracks.len(), 3);
+    assert_eq!(layout.tracks[1].codec_id, "A_AAC");
+    assert_eq!(layout.tracks[1].language.as_deref(), Some("eng"));
+    assert_eq!(layout.tracks[1].audio.as_ref().unwrap().channels, 2);
+    assert_eq!(layout.tracks[2].codec_id, "A_OPUS");
+    assert_eq!(layout.tracks[2].language.as_deref(), Some("spa"));
+    assert_eq!(layout.tracks[2].codec_delay_ns, 6_500_000);
+    assert_eq!(layout.tracks[2].seek_pre_roll_ns, 80_000_000);
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+
+    // Both copied audio tracks must decode byte-for-byte identically to their continuous references!
+    assert_eq!(decode_pcm(writer.path(), 0)?, ref_aac_pcm);
+    assert_eq!(decode_pcm(writer.path(), 1)?, ref_opus_pcm);
+    let v_pts = probe_pts(writer.path(), "v:0", "frame=pts")?;
+    assert_eq!(v_pts, (0..72).map(|i| i * 40).collect::<Vec<_>>());
+    Ok(())
+}
+
+fn write_single_track_mkv(
+    path: &Path,
+    raw_ebml: &[u8],
+    tracks_body: &[u8],
+    blocks: &[ephemerad::archive::cluster::ParsedBlock],
+    shift_ticks: i64,
+) -> Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(raw_ebml)?;
+    file.write_all(&UNKNOWN_SEGMENT_HEADER)?;
+    let info = ephemerad::archive::cluster::encode_info(1_000_000, None, None, None)?;
+    file.write_all(&info)?;
+    file.write_all(&element_bytes(id::TRACKS, tracks_body)?)?;
+    let rebased: Vec<ephemerad::archive::cluster::RebasedBlock> = blocks
+        .iter()
+        .map(|b| ephemerad::archive::cluster::RebasedBlock {
+            track_number: b.track_number,
+            archive_pts_ticks: b.local_pts_ticks + shift_ticks,
+            flags: b.flags,
+            is_keyframe: b.is_keyframe,
+            is_block_group: b.is_block_group,
+            block_duration: b.block_duration,
+            discard_padding_ns: b.discard_padding_ns,
+            extra_group_children: b.extra_group_children.clone(),
+            payload: b.payload.clone(),
+        })
+        .collect();
+    for (cluster_bytes, _) in ephemerad::archive::cluster::encode_clusters(&rebased, None, false)? {
+        file.write_all(&cluster_bytes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bframes_preserve_decode_order_and_reject_non_independent_start() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    // 3 jobs of H.264 with B-frames (-bf 2) where decode order != presentation order.
+    for job in 0..3 {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "testsrc2=s=160x96:r=25:d=3,trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS",
+                job * 24,
+                (job + 1) * 24
+            ),
+            "-map",
+            "0:v",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "2",
+            "-g",
+            "24",
+            "-flags",
+            "+global_header",
+            "-f",
+            "matroska",
+            "-avoid_negative_ts",
+            "disabled",
+            "-live",
+            "1",
+            "-write_crc32",
+            "0",
+            "-",
+        ]);
+        let spec = JobSpec {
+            source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+            source_fragments: vec![format!("h264-{job}")],
+            allow_gap_before: false,
+        };
+        writer.commit_job_from_command(&mut journal, &mut cmd, &spec)?;
+    }
+
+    // Now test rejecting a non-independent start (first video block lacks keyframe flag 0x80).
+    let before_len = writer.committed_bytes();
+    let tracks_body = journal.archive_stream("main")?.unwrap().tracks_ebml;
+    let non_keyframe_stream = build_synthetic_mkv(&tracks_body, 0, &[(1, 0, 0x00), (1, 40, 0x00)])?;
+    let err = writer
+        .commit_job_from_reader(
+            &mut journal,
+            Cursor::new(non_keyframe_stream),
+            &JobSpec {
+                source_span_us: 2_880_000..3_840_000,
+                source_fragments: vec!["bad-start".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::NotIndependentStart(_))
+    ));
+    assert_eq!(writer.committed_bytes(), before_len);
+    assert_eq!(fs::metadata(writer.path())?.len(), before_len);
+
+    // Also reject an open-GOP leading B-frame presenting before the job's keyframe.
+    let open_gop_stream = build_synthetic_mkv(&tracks_body, 100, &[(1, 0, 0x80), (1, -40, 0x00)])?;
+    let err = writer
+        .commit_job_from_reader(
+            &mut journal,
+            Cursor::new(open_gop_stream),
+            &JobSpec {
+                source_span_us: 2_880_000..3_840_000,
+                source_fragments: vec!["open-gop".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::NotIndependentStart(_))
+    ));
+    assert_eq!(fs::metadata(writer.path())?.len(), before_len);
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    let v_pts = probe_pts(writer.path(), "v:0", "frame=pts")?;
+    assert_eq!(v_pts, (0..72).map(|i| i * 40).collect::<Vec<_>>());
+    let decode = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            writer.path().to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .status()?;
+    assert!(decode.success());
+    Ok(())
+}
+
+fn build_synthetic_mkv(
+    tracks_body: &[u8],
+    cluster_ts: u64,
+    blocks: &[(u64, i16, u8)],
+) -> Result<Vec<u8>> {
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+    let mut out = element_bytes(id::EBML, &ebml_body)?;
+    out.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    out.extend(ephemerad::archive::cluster::encode_info(
+        1_000_000, None, None, None,
+    )?);
+    out.extend(element_bytes(id::TRACKS, tracks_body)?);
+    let mut cbody = uint_element(id::TIMESTAMP, cluster_ts)?;
+    for &(track, rel, flags) in blocks {
+        let mut b = Vec::new();
+        ebml::push_vint(&mut b, track)?;
+        b.extend_from_slice(&rel.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b)?);
+    }
+    out.extend(element_bytes(id::CLUSTER, &cbody)?);
+    Ok(out)
+}
+
+#[test]
+fn timestamp_resets_and_non_contiguous_jobs() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    let (adts, bounds) = make_aac_adts(523, 1, 3)?;
+    let ref_aac = work_dir.join("ref.aac");
+    fs::write(&ref_aac, &adts[bounds[1]..bounds[136]])?;
+    let ref_pcm = decode_pcm(&ref_aac, 0)?;
+
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    // Job 0: starts at 0. Job 1: huge forward offset (+123.456 s). Job 2: reset back to +5.0 s!
+    let offsets = ["0", "123.456", "5.0"];
+    for (job, offset) in offsets.iter().enumerate() {
+        let m4a = work_dir.join(format!("a-{job}.m4a"));
+        wrap_adts_to_m4a(&adts[bounds[1 + 45 * job]..bounds[46 + 45 * job]], &m4a)?;
+        let extra = if *offset == "0" {
+            vec![]
+        } else {
+            vec!["-output_ts_offset", *offset]
+        };
+        let mut cmd = ffmpeg_svtav1_job_cmd(
+            job * 24,
+            (job + 1) * 24,
+            3,
+            &[(&m4a, 0.0, Some("eng"))],
+            &extra,
+        );
+        // Reject out-of-order / skipped-gap commit before committing the contiguous job.
+        if job == 1 {
+            let err = writer
+                .commit_job_from_command(
+                    &mut journal,
+                    &mut ffmpeg_svtav1_job_cmd(24, 48, 3, &[(&m4a, 0.0, Some("eng"))], &extra),
+                    &JobSpec {
+                        source_span_us: 1_920_000..2_880_000,
+                        source_fragments: vec!["skipped".into()],
+                        allow_gap_before: false,
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::NonContiguousJob(_))
+            ));
+        }
+        writer.commit_job_from_command(
+            &mut journal,
+            &mut cmd,
+            &JobSpec {
+                source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+                source_fragments: vec![format!("seg-{job}")],
+                allow_gap_before: false,
+            },
+        )?;
+    }
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    let v_pts = probe_pts(writer.path(), "v:0", "frame=pts")?;
+    assert_eq!(v_pts, (0..72).map(|i| i * 40).collect::<Vec<_>>());
+    assert_eq!(decode_pcm(writer.path(), 0)?, ref_pcm);
+    Ok(())
+}
+
+#[test]
+fn incompatible_track_changes_keep_archive_and_originals_safe() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    let (adts_48_mono, b_mono) = make_aac_adts(440, 1, 2)?;
+    let (adts_48_stereo, b_stereo) = make_aac_adts(440, 2, 2)?;
+
+    let a0 = work_dir.join("a0.m4a");
+    let a1_stereo = work_dir.join("a1_stereo.m4a");
+    wrap_adts_to_m4a(&adts_48_mono[b_mono[1]..b_mono[46]], &a0)?;
+    wrap_adts_to_m4a(&adts_48_stereo[b_stereo[1]..b_stereo[46]], &a1_stereo)?;
+
+    // Place a source original inside the recording directory and verify it is never touched.
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let original_path = rec_dir.join("source/video-960000.ts");
+    fs::write(&original_path, b"precious-original-bytes")?;
+
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let mut cmd0 = ffmpeg_svtav1_job_cmd(0, 24, 2, &[(&a0, 0.0, Some("eng"))], &[]);
+    writer.commit_job_from_command(
+        &mut journal,
+        &mut cmd0,
+        &JobSpec {
+            source_span_us: 0..960_000,
+            source_fragments: vec!["video-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    let safe_bytes = fs::read(writer.path())?;
+    let safe_hash: [u8; 32] = Sha256::digest(&safe_bytes).into();
+    let spec1 = JobSpec {
+        source_span_us: 960_000..1_920_000,
+        source_fragments: vec!["video-960000".into()],
+        allow_gap_before: false,
+    };
+
+    // 1. Resolution change (320x180 instead of 160x96).
+    let mut res_change = Command::new("ffmpeg");
+    res_change.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=320x180:r=25:d=0.96",
+        "-i",
+        a0.to_str().unwrap(),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:a",
+        "copy",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "12",
+        "-svtav1-params",
+        "lp=2",
+        "-flags",
+        "+global_header",
+        "-g",
+        "24",
+        "-f",
+        "matroska",
+        "-live",
+        "1",
+        "-write_crc32",
+        "0",
+        "-",
+    ]);
+
+    // 2. Codec change (H.264 instead of AV1).
+    let mut codec_change = Command::new("ffmpeg");
+    codec_change.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x96:r=25:d=0.96",
+        "-i",
+        a0.to_str().unwrap(),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:a",
+        "copy",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-c:v",
+        "libx264",
+        "-flags",
+        "+global_header",
+        "-g",
+        "24",
+        "-f",
+        "matroska",
+        "-live",
+        "1",
+        "-write_crc32",
+        "0",
+        "-",
+    ]);
+
+    // 3. Audio channel count change (stereo instead of mono).
+    let mut chan_change = ffmpeg_svtav1_job_cmd(24, 48, 2, &[(&a1_stereo, 0.0, Some("eng"))], &[]);
+
+    // 4. Audio sample rate change (44.1 kHz instead of 48 kHz).
+    let mut sr_change = Command::new("ffmpeg");
+    sr_change.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x96:r=25:d=0.96",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:r=44100:d=0.96",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:a",
+        "aac",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "12",
+        "-svtav1-params",
+        "lp=2",
+        "-flags",
+        "+global_header",
+        "-g",
+        "24",
+        "-f",
+        "matroska",
+        "-live",
+        "1",
+        "-write_crc32",
+        "0",
+        "-",
+    ]);
+
+    // 5. Missing audio track (video-only).
+    let mut missing_track = ffmpeg_svtav1_job_cmd(24, 48, 2, &[], &[]);
+
+    for (label, cmd) in [
+        ("resolution", &mut res_change),
+        ("codec", &mut codec_change),
+        ("channels", &mut chan_change),
+        ("sample_rate", &mut sr_change),
+        ("missing_track", &mut missing_track),
+    ] {
+        let err = writer
+            .commit_job_from_command(&mut journal, cmd, &spec1)
+            .expect_err(&format!("{label} change must be rejected"));
+        assert!(
+            matches!(
+                err.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::IncompatibleTracks(_))
+            ),
+            "{label}: unexpected error {err}"
+        );
+        // Main archive bytes, journal, and original source file remain 100% untouched!
+        assert_eq!(
+            Sha256::digest(fs::read(writer.path())?).as_slice(),
+            &safe_hash
+        );
+        assert_eq!(journal.archive_jobs("main")?.len(), 1);
+        assert_eq!(fs::read(&original_path)?, b"precious-original-bytes");
+    }
+
+    // 6 & 7. Mutated CodecPrivate and mutated CodecDelay on otherwise identical tracks.
+    let tracks_body = journal.archive_stream("main")?.unwrap().tracks_ebml;
+    let mutated_private = mutate_track_field(&tracks_body, 2, id::CODEC_PRIVATE, &[0x12, 0x10])?;
+    let mutated_delay =
+        mutate_track_field(&tracks_body, 2, id::CODEC_DELAY, &[0x00, 0x98, 0x96, 0x80])?;
+    for (label, bad_tracks) in [
+        ("codec_private", mutated_private),
+        ("codec_delay", mutated_delay),
+    ] {
+        let bad_stream = build_synthetic_mkv(&bad_tracks, 0, &[(1, 0, 0x80)])?;
+        let err = writer
+            .commit_job_from_reader(&mut journal, Cursor::new(bad_stream), &spec1)
+            .expect_err(&format!("{label} mutation must be rejected"));
+        assert!(
+            matches!(
+                err.downcast_ref::<ArchiveError>(),
+                Some(ArchiveError::IncompatibleTracks(_))
+            ),
+            "{label}: unexpected error {err}"
+        );
+        assert_eq!(
+            Sha256::digest(fs::read(writer.path())?).as_slice(),
+            &safe_hash
+        );
+        assert_eq!(fs::read(&original_path)?, b"precious-original-bytes");
+    }
+    Ok(())
+}
+
+fn mutate_track_field(
+    tracks_body: &[u8],
+    target_track: u64,
+    field_id: u32,
+    new_val: &[u8],
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for entry in ebml::scan_slice(tracks_body)? {
+        if entry.id != id::TRACK_ENTRY {
+            out.extend_from_slice(entry.whole(tracks_body));
+            continue;
+        }
+        let body = entry.body(tracks_body);
+        let mut is_target = false;
+        for field in ebml::scan_slice(body)? {
+            if field.id == id::TRACK_NUMBER && ebml::read_uint(field.body(body))? == target_track {
+                is_target = true;
+            }
+        }
+        if !is_target {
+            out.extend_from_slice(entry.whole(tracks_body));
+            continue;
+        }
+        let mut rebuilt = Vec::new();
+        let mut replaced = false;
+        for field in ebml::scan_slice(body)? {
+            if field.id == field_id {
+                rebuilt.extend(element_bytes(field_id, new_val)?);
+                replaced = true;
+            } else {
+                rebuilt.extend_from_slice(field.whole(body));
+            }
+        }
+        if !replaced {
+            rebuilt.extend(element_bytes(field_id, new_val)?);
+        }
+        out.extend(element_bytes(id::TRACK_ENTRY, &rebuilt)?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn late_tracks_reject_or_isolate_into_companion_mkv() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    let (eng_adts, eng_b) = make_aac_adts(440, 1, 4)?;
+    let (spa_adts, spa_b) = make_aac_adts(770, 1, 2)?;
+
+    let ref_eng = work_dir.join("ref_eng.aac");
+    fs::write(&ref_eng, &eng_adts[eng_b[1]..eng_b[181]])?;
+    let ref_eng_pcm = decode_pcm(&ref_eng, 0)?;
+
+    let ref_spa = work_dir.join("ref_spa.aac");
+    fs::write(&ref_spa, &spa_adts[spa_b[1]..spa_b[91]])?;
+    let ref_spa_pcm = decode_pcm(&ref_spa, 0)?;
+
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+
+    // Jobs 0 and 1 have [Video, eng].
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    for job in 0..2 {
+        let eng = work_dir.join(format!("eng-{job}.m4a"));
+        wrap_adts_to_m4a(&eng_adts[eng_b[1 + 45 * job]..eng_b[46 + 45 * job]], &eng)?;
+        let mut cmd = ffmpeg_svtav1_job_cmd(
+            job * 24,
+            (job + 1) * 24,
+            4,
+            &[(&eng, 0.0, Some("eng"))],
+            &[],
+        );
+        writer.commit_job_from_command(
+            &mut journal,
+            &mut cmd,
+            &JobSpec {
+                source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+                source_fragments: vec![format!("seg-{job}")],
+                allow_gap_before: false,
+            },
+        )?;
+    }
+
+    // Job 2 introduces a late Spanish audio track!
+    let eng2 = work_dir.join("eng-2.m4a");
+    let spa2 = work_dir.join("spa-2.m4a");
+    wrap_adts_to_m4a(&eng_adts[eng_b[91]..eng_b[136]], &eng2)?;
+    wrap_adts_to_m4a(&spa_adts[spa_b[1]..spa_b[46]], &spa2)?;
+
+    // With default LateTrackPolicy::Reject, job 2 is refused cleanly with main MKV intact.
+    let pre_reject_bytes = fs::read(writer.path())?;
+    let err = writer
+        .commit_job_from_command(
+            &mut journal,
+            &mut ffmpeg_svtav1_job_cmd(
+                48,
+                72,
+                4,
+                &[(&eng2, 0.0, Some("eng")), (&spa2, 0.0, Some("spa"))],
+                &[],
+            ),
+            &JobSpec {
+                source_span_us: 1_920_000..2_880_000,
+                source_fragments: vec!["seg-2".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::LateTracks { extra_tracks }) if extra_tracks.len() == 1
+    ));
+    assert_eq!(fs::read(writer.path())?, pre_reject_bytes);
+    drop(writer);
+
+    // Reopen with LateTrackPolicy::IsolateCompanion and commit Jobs 2 & 3!
+    let iso_cfg = ArchiveConfig {
+        late_track_policy: LateTrackPolicy::IsolateCompanion,
+        ..ArchiveConfig::default()
+    };
+    let mut writer = ArchiveWriter::open(&mut journal, iso_cfg.clone())?;
+    let mut companion_stream = String::new();
+    let mut companion_file = String::new();
+
+    for (k, job) in [(0usize, 2usize), (1usize, 3usize)] {
+        let eng = work_dir.join(format!("eng-{job}.m4a"));
+        let spa = work_dir.join(format!("spa-{job}.m4a"));
+        wrap_adts_to_m4a(&eng_adts[eng_b[1 + 45 * job]..eng_b[46 + 45 * job]], &eng)?;
+        wrap_adts_to_m4a(&spa_adts[spa_b[1 + 45 * k]..spa_b[46 + 45 * k]], &spa)?;
+        let mut cmd = ffmpeg_svtav1_job_cmd(
+            job * 24,
+            (job + 1) * 24,
+            4,
+            &[(&eng, 0.0, Some("eng")), (&spa, 0.0, Some("spa"))],
+            &[],
+        );
+        let outcome = writer.commit_job_from_command(
+            &mut journal,
+            &mut cmd,
+            &JobSpec {
+                source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+                source_fragments: vec![format!("seg-{job}")],
+                allow_gap_before: false,
+            },
+        )?;
+        assert_eq!(outcome.companion_commits.len(), 1);
+        companion_stream = outcome.companion_commits[0].stream.clone();
+        companion_file = outcome.companion_commits[0].file_name.clone();
+        assert_eq!(outcome.companion_commits[0].job_index, k as u64);
+    }
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    let mut comp_writer =
+        ArchiveWriter::open_stream(&mut journal, &companion_stream, &companion_file, iso_cfg)?;
+    comp_writer.finalize(&mut journal, &FinalizeOptions::default())?;
+
+    // Verify both main MKV and companion MKV are valid, continuous, and match PCM references!
+    let snap = archive_snapshot(&rec_dir, &test_recording().broadcast)?;
+    assert_eq!(snap.streams.len(), 2);
+    let comp_meta = snap
+        .streams
+        .iter()
+        .find(|s| s.stream == companion_stream)
+        .unwrap();
+    assert_eq!(comp_meta.origin_broadcast_us, 1_920_000);
+    assert!(comp_meta.finalized);
+
+    assert_eq!(decode_pcm(writer.path(), 0)?, ref_eng_pcm);
+    assert_eq!(decode_pcm(comp_writer.path(), 0)?, ref_spa_pcm);
+    let v_pts = probe_pts(writer.path(), "v:0", "frame=pts")?;
+    assert_eq!(v_pts, (0..96).map(|i| i * 40).collect::<Vec<_>>());
+    verify_mkv_file(&mut File::open(comp_writer.path())?)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_tail_recovery_missing_audio_gap_and_cluster_bounds() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+
+    let (adts, bounds) = make_aac_adts(621, 1, 3)?;
+    let ref_aac = work_dir.join("ref.aac");
+    fs::write(&ref_aac, &adts[bounds[1]..bounds[136]])?;
+    let ref_pcm = decode_pcm(&ref_aac, 0)?;
+
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    let m0 = work_dir.join("a0.m4a");
+    wrap_adts_to_m4a(&adts[bounds[1]..bounds[46]], &m0)?;
+    writer.commit_job_from_command(
+        &mut journal,
+        &mut ffmpeg_svtav1_job_cmd(0, 24, 3, &[(&m0, 0.0, Some("eng"))], &[]),
+        &JobSpec {
+            source_span_us: 0..960_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let committed_after_0 = writer.committed_bytes();
+    let archive_path = writer.path().to_path_buf();
+    drop(writer);
+
+    // Simulate a crash midway through writing a Cluster for job 1.
+    {
+        let mut f = OpenOptions::new().append(true).open(&archive_path)?;
+        f.write_all(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0x00, 0x00, 0xAA, 0xBB, 0xCC])?;
+        f.sync_all()?;
+    }
+    assert!(fs::metadata(&archive_path)?.len() > committed_after_0);
+
+    // Reopen must truncate ONLY the uncommitted tail back to committed_after_0.
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    assert_eq!(fs::metadata(&archive_path)?.len(), committed_after_0);
+    assert_eq!(writer.committed_bytes(), committed_after_0);
+
+    // Missing audio samples at cut (skip 2 AAC packets = ~42.7 ms gap) must be rejected!
+    let m1_gap = work_dir.join("a1_gap.m4a");
+    wrap_adts_to_m4a(&adts[bounds[48]..bounds[91]], &m1_gap)?;
+    let gap_err = writer
+        .commit_job_from_command(
+            &mut journal,
+            &mut ffmpeg_svtav1_job_cmd(
+                24,
+                48,
+                3,
+                &[(&m1_gap, 2.0 * 1024.0 / 48000.0, Some("eng"))],
+                &[],
+            ),
+            &JobSpec {
+                source_span_us: 960_000..1_920_000,
+                source_fragments: vec!["seg-1-gap".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        gap_err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::AudioContinuity(_))
+    ));
+    assert_eq!(fs::metadata(&archive_path)?.len(), committed_after_0);
+
+    // Resume cleanly with jobs 1 and 2.
+    for job in 1..3 {
+        let m = work_dir.join(format!("a{job}.m4a"));
+        wrap_adts_to_m4a(&adts[bounds[1 + 45 * job]..bounds[46 + 45 * job]], &m)?;
+        writer.commit_job_from_command(
+            &mut journal,
+            &mut ffmpeg_svtav1_job_cmd(job * 24, (job + 1) * 24, 3, &[(&m, 0.0, Some("eng"))], &[]),
+            &JobSpec {
+                source_span_us: (job as i64 * 960_000)..((job as i64 + 1) * 960_000),
+                source_fragments: vec![format!("seg-{job}")],
+                allow_gap_before: false,
+            },
+        )?;
+    }
+
+    // Verify bounded cluster enforcement rejects an oversized cluster without modifying the file.
+    let small_bound_dir = dir.path().join("bounded");
+    let mut bj = Journal::create(&small_bound_dir, test_recording())?;
+    let mut bw = ArchiveWriter::open(
+        &mut bj,
+        ArchiveConfig {
+            max_cluster_bytes: 4096,
+            ..ArchiveConfig::default()
+        },
+    )?;
+    let big_tracks = journal.archive_stream("main")?.unwrap().tracks_ebml;
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+    let mut huge_stream = element_bytes(id::EBML, &ebml_body)?;
+    huge_stream.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    huge_stream.extend(element_bytes(id::TRACKS, &big_tracks)?);
+    let mut huge_cluster = uint_element(id::TIMESTAMP, 0)?;
+    let mut huge_block = vec![0x81, 0, 0, 0x80];
+    huge_block.resize(5000, 0);
+    huge_cluster.extend(element_bytes(id::SIMPLE_BLOCK, &huge_block)?);
+    huge_stream.extend(element_bytes(id::CLUSTER, &huge_cluster)?);
+    let err = bw
+        .commit_job_from_reader(
+            &mut bj,
+            Cursor::new(huge_stream),
+            &JobSpec {
+                source_span_us: 0..960_000,
+                source_fragments: vec!["huge".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::ClusterTooLarge(_))
+    ));
+    assert_eq!(bw.committed_bytes(), 0);
+    assert_eq!(fs::metadata(bw.path())?.len(), 0);
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    assert_eq!(decode_pcm(writer.path(), 0)?, ref_pcm);
+
+    // recording_usage accounts for the finalized archive.mkv bytes as well.
+    let (_, usage) = recording_usage(&rec_dir, &test_recording().broadcast)?;
+    let mkv_len = fs::metadata(writer.path())?.len();
+    assert!(usage >= mkv_len);
+    Ok(())
+}
+
+#[test]
+fn unknown_size_clusters_stream_and_commit_cleanly() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    // Minimal valid video TrackEntry (Track 1, V_AV1, 160x96).
+    let mut vinfo = uint_element(id::PIXEL_WIDTH, 160)?;
+    vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96)?);
+    let mut entry = uint_element(id::TRACK_NUMBER, 1)?;
+    entry.extend(uint_element(id::TRACK_UID, 1)?);
+    entry.extend(uint_element(id::TRACK_TYPE, 1)?);
+    entry.extend(element_bytes(id::CODEC_ID, b"V_AV1")?);
+    entry.extend(element_bytes(id::VIDEO, &vinfo)?);
+    let tracks_body = element_bytes(id::TRACK_ENTRY, &entry)?;
+
+    // Build a stream with TWO unknown-size Clusters (01 FF FF FF FF FF FF FF).
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+    let mut stream = element_bytes(id::EBML, &ebml_body)?;
+    stream.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    stream.extend(element_bytes(id::TRACKS, &tracks_body)?);
+    for ts in [0u64, 40u64] {
+        // Cluster ID + unknown 8-byte VINT size
+        stream.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        stream.extend(uint_element(id::TIMESTAMP, ts)?);
+        let block = vec![0x81, 0x00, 0x00, 0x80, 0x01, 0x02, 0x03];
+        stream.extend(element_bytes(id::SIMPLE_BLOCK, &block)?);
+    }
+
+    let outcome = writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(stream),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["live-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(outcome.cluster_count, 2);
+    assert_eq!(outcome.cues_recorded, 2);
+
+    let report = writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    assert_eq!(report.cues_count, 2);
+    let mut f = File::open(writer.path())?;
+    let verified = verify_mkv_file(&mut f)?;
+    assert_eq!(verified.cluster_offsets.len(), 2);
+    assert_eq!(verified.cue_count, 2);
+    // All written clusters must have known finite size.
+    assert!(verified.layout.children.iter().all(|c| !c.unknown_size));
+    assert!(f.seek(SeekFrom::End(0))? == report.final_bytes);
+    Ok(())
+}
+
+#[test]
+fn v5_journal_remains_read_only_for_archive_snapshot_and_explicit_gap_jump_commits() -> Result<()> {
+    // 1. Read-only archive_snapshot leaves a v5 journal byte-identical.
+    let v5_dir = tempdir()?;
+    let db_path = v5_dir.path().join("journal.sqlite3");
+    let db = rusqlite::Connection::open(&db_path)?;
+    db.execute_batch(include_str!("../src/recording/schema.sql"))?;
+    db.execute_batch(include_str!("../src/recording/sources.sql"))?;
+    db.execute_batch(include_str!("../src/recording/chat.sql"))?;
+    db.execute_batch(include_str!("../src/recording/playback.sql"))?;
+    db.execute_batch(include_str!("../src/recording/retention.sql"))?;
+    db.execute(
+        "INSERT INTO recording(singleton,platform,broadcast_id,platform_start_utc_us,capture_start_utc_us,revision)
+         VALUES(1,'kick','archive-test-1',100,200,3)",
+        [],
+    )?;
+    drop(db);
+    let before_v5 = fs::read(&db_path)?;
+    let empty = archive_snapshot(v5_dir.path(), &test_recording().broadcast)?;
+    assert!(empty.streams.is_empty());
+    assert!(empty.jobs.is_empty());
+    assert!(empty.cues.is_empty());
+    assert_eq!(fs::read(&db_path)?, before_v5);
+
+    // 2. Opening migrates v5 -> v6 and allows an explicit broadcast gap jump (allow_gap_before = true).
+    let mut journal = Journal::open(v5_dir.path(), &test_recording().broadcast)?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let mut vinfo = uint_element(id::PIXEL_WIDTH, 160)?;
+    vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96)?);
+    let mut entry = uint_element(id::TRACK_NUMBER, 1)?;
+    entry.extend(uint_element(id::TRACK_UID, 1)?);
+    entry.extend(uint_element(id::TRACK_TYPE, 1)?);
+    entry.extend(element_bytes(id::CODEC_ID, b"V_AV1")?);
+    entry.extend(element_bytes(id::VIDEO, &vinfo)?);
+    let tracks_body = element_bytes(id::TRACK_ENTRY, &entry)?;
+
+    let job0 = build_synthetic_mkv(&tracks_body, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    let job1 = build_synthetic_mkv(&tracks_body, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job0),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job1),
+        &JobSpec {
+            source_span_us: 5_000_000..5_080_000,
+            source_fragments: vec!["seg-after-gap".into()],
+            allow_gap_before: true,
+        },
+    )?;
+    let jobs = journal.archive_jobs("main")?;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].source_start_us, 5_000_000);
+    assert_eq!(jobs[1].archive_start_ticks, 80);
+    assert_eq!(jobs[1].archive_end_ticks, 160);
+    Ok(())
+}

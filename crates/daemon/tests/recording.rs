@@ -309,7 +309,7 @@ fn version_one_upgrades_only_after_matching_the_broadcast() -> Result<()> {
     assert_eq!(journal.capture_status()?.stored_bytes, 0);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        5
+        6
     );
     Ok(())
 }
@@ -627,12 +627,12 @@ fn missing_and_incompatible_journals_are_never_silently_initialized() -> Result<
     let db = rusqlite::Connection::open(path)?;
     db.execute_batch("CREATE TABLE other (id INTEGER PRIMARY KEY)")?;
     assert!(Journal::create(dir.path(), recording()).is_err());
-    db.pragma_update(None, "user_version", 6)?;
+    db.pragma_update(None, "user_version", 7)?;
     assert!(Journal::open(dir.path(), &recording().broadcast).is_err());
     assert!(Journal::create(dir.path(), recording()).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        6
+        7
     );
     Ok(())
 }
@@ -680,7 +680,7 @@ fn playback_of_an_old_recording_is_read_only_until_writer_reconnects() -> Result
     assert_eq!(current.revision, summary.revision);
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        5
+        6
     );
     Ok(())
 }

@@ -210,7 +210,7 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     fs::create_dir_all(&foreign).unwrap();
     File::create_new(fresh.join("journal.sqlite3")).unwrap();
     let db = rusqlite::Connection::open(foreign.join("journal.sqlite3")).unwrap();
-    db.pragma_update(None, "user_version", 6).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
     let (send, mut polls) = mpsc::unbounded_channel();
     let (updates, view) = watch::channel(Snapshot::from([(
         "example".into(),
@@ -235,7 +235,7 @@ async fn interrupted_journal_creation_recovers_but_an_incompatible_file_is_prese
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
     worker.stop().await;
 }
