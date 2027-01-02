@@ -1430,7 +1430,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--keep-outputs",
         action="store_true",
-        help="Keep encoded MKVs in --work-dir (useful for external VMAF evaluation)",
+        help="Keep encoded MKVs in WORK_DIR/encoded or print a separate output directory if --work-dir is omitted",
     )
     p.add_argument(
         "--score-pair",
@@ -1866,8 +1866,13 @@ def main(argv: list[str] | None = None) -> int:
 
         norm_dir = work_dir / "normalized"
         norm_dir.mkdir(parents=True, exist_ok=True)
-        out_dir = work_dir / "encoded"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if args.keep_outputs and tmp_ctx is not None:
+            # Keep only the requested encodes when the scratch directory expires.
+            out_dir = Path(tempfile.mkdtemp(prefix="ephemera-encoded-"))
+            print(f"Keeping encoded MKVs in {out_dir}", file=sys.stderr)
+        else:
+            out_dir = work_dir / "encoded"
+            out_dir.mkdir(parents=True, exist_ok=True)
 
         clip_items: list[tuple[str, Path, dict[str, object]]] = []
         for name, raw_path in raw_clips.items():
