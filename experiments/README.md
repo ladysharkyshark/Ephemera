@@ -115,6 +115,20 @@ and leaves the quality and trial controls alone. Timings start after Firefox
 acknowledges navigation. Counts include dropped frames. A missing Resource
 Timing entry or an idle video element cannot establish offline status.
 
+## Kick live-to-VOD matching (#21)
+
+See [live-to-VOD availability and matching](../docs/kick-vod.md) for empirical
+findings across public Kick channels and the matching/refusal criteria. Run
+the sanitized playlist/API fixture checks and the synthetic FFmpeg matching
+suite offline in the pinned Kick shell:
+
+```sh
+nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/kick_vod_match.py experiments/fixtures/kick_vod.json --self-test
+nix develop --quiet --no-update-lock-file .#kick --command \
+  ruff check experiments/kick_vod_match.py
+```
+
 ## Source DVR over HTTP (#8)
 
 The [daemon test](../crates/daemon/src/playback/tests.rs) starts the real

@@ -1,0 +1,153 @@
+{
+  "description": "Sanitized Kick live-to-VOD API and HLS playlist fixtures for #21 (no real channels, tokens, signed URLs, or chat content).",
+  "cases": [
+    {
+      "name": "vod_enabled_live",
+      "channel_id": 100001,
+      "broadcast_id": "00000000-0000-7000-8000-000000000001",
+      "channel_vod_enabled": true,
+      "list_entry": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "is_live": true,
+        "status": "public",
+        "duration": 0,
+        "start_time": "2027-01-01T17:04:01Z",
+        "original_expires_at": "2027-01-31T17:04:01Z",
+        "recording_url": "",
+        "caption_language_codes": ["de", "en", "es", "fr", "ja", "pl", "pt", "th", "zh"]
+      },
+      "single_video_http": 200,
+      "single_video_entry": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "is_live": true,
+        "status": "public",
+        "duration": 0,
+        "start_time": "2027-01-01T17:04:01Z",
+        "original_expires_at": "2027-01-31T17:04:01Z",
+        "recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2027/1/1/17/04/rec/media/hls/master.m3u8"
+      },
+      "vod_master_m3u8": "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subtitles\",NAME=\"English\",AUTOSELECT=YES,DEFAULT=NO,FORCED=NO,URI=\"subtitles/en/playlist.m3u8\",LANGUAGE=\"en\"\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=8869576,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60.000,SUBTITLES=\"subtitles\"\n1080p60/playlist.m3u8\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=3329222,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,FRAME-RATE=60.000,SUBTITLES=\"subtitles\"\n720p60/playlist.m3u8\n",
+      "vod_media_m3u8": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PROGRAM-DATE-TIME:2027-01-02T01:00:58.316Z\n#EXTINF:10.000,\n2862.ts\n#EXT-X-PROGRAM-DATE-TIME:2027-01-02T01:01:08.316Z\n#EXTINF:10.000,\n2863.ts\n#EXT-X-ENDLIST\n",
+      "expected": {
+        "vod_state": "available",
+        "alternate_audio_mixes": 0,
+        "subtitle_tracks": 1,
+        "has_endlist_while_live": true,
+        "discontinuities": 0,
+        "scte35_cues": 0
+      }
+    },
+    {
+      "name": "vod_delayed_startup_and_batching",
+      "channel_id": 100002,
+      "broadcast_id": "00000000-0000-7000-8000-000000000002",
+      "channel_vod_enabled": true,
+      "single_video_http": 200,
+      "single_video_entry": {
+        "id": "00000000-0000-7000-8000-000000000002",
+        "is_live": true,
+        "status": "public",
+        "duration": 0,
+        "start_time": "2027-01-02T01:00:00Z",
+        "recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2027/1/2/01/00/rec/media/hls/master.m3u8"
+      },
+      "live_edge_utc": "2027-01-02T01:00:36.000Z",
+      "vod_media_m3u8": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PROGRAM-DATE-TIME:2027-01-02T01:00:00.000Z\n#EXTINF:10.000,\n0.ts\n#EXT-X-ENDLIST\n",
+      "expected": {
+        "vod_state": "delayed",
+        "lag_seconds": 26.0,
+        "has_endlist_while_live": true
+      }
+    },
+    {
+      "name": "vod_absent_despite_vod_enabled",
+      "channel_id": 100003,
+      "broadcast_id": "00000000-0000-7000-8000-000000000003",
+      "channel_vod_enabled": true,
+      "list_entry": null,
+      "single_video_http": 404,
+      "single_video_error": {
+        "data": {
+          "details": "Video not found",
+          "type": "VIDEO_NOT_FOUND"
+        }
+      },
+      "expected": {
+        "vod_state": "absent",
+        "refusal_reason": "vod_not_found"
+      }
+    },
+    {
+      "name": "vod_with_discontinuity_and_pdt_jump",
+      "channel_id": 100004,
+      "broadcast_id": "00000000-0000-7000-8000-000000000004",
+      "channel_vod_enabled": true,
+      "single_video_http": 200,
+      "single_video_entry": {
+        "id": "00000000-0000-7000-8000-000000000004",
+        "is_live": false,
+        "status": "public",
+        "duration": 136373,
+        "start_time": "2026-10-19T14:15:00Z",
+        "end_time": "2026-10-21T04:08:19Z",
+        "recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2026/10/19/14/15/rec/media/hls/master.m3u8"
+      },
+      "vod_media_m3u8": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:6395\n#EXT-X-PROGRAM-DATE-TIME:2026-10-20T08:13:52.637Z\n#EXTINF:6.234,\n6395.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-TWITCH-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-10-20T08:14:25.899Z\n#EXTINF:10.000,\n6397.ts\n#EXT-X-ENDLIST\n",
+      "expected": {
+        "vod_state": "available",
+        "discontinuities": 1,
+        "pdt_jump_seconds": 27.028
+      }
+    },
+    {
+      "name": "vod_with_scte35_midroll_and_audio_only",
+      "channel_id": 100005,
+      "broadcast_id": "00000000-0000-7000-8000-000000000005",
+      "channel_vod_enabled": true,
+      "single_video_http": 200,
+      "single_video_entry": {
+        "id": "00000000-0000-7000-8000-000000000005",
+        "is_live": false,
+        "status": "public",
+        "duration": 31706,
+        "start_time": "2027-01-01T23:00:00Z",
+        "end_time": "2027-01-02T07:50:00Z",
+        "recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2027/1/1/23/00/rec/media/hls/master.m3u8"
+      },
+      "vod_master_m3u8": "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2351076,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,VIDEO=\"720p30\",FRAME-RATE=30.000\n720p30/playlist.m3u8\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio_only\",NAME=\"audio_only\",AUTOSELECT=NO,DEFAULT=NO\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=139120,CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"\naudio_only/playlist.m3u8\n",
+      "vod_media_m3u8": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:13\n#EXT-X-MEDIA-SEQUENCE:73\n#EXT-X-PROGRAM-DATE-TIME:2027-01-01T23:14:40.134Z\n#EXTINF:4.167,\n73.ts\n#EXT-X-DATERANGE:ID=\"EXAMPLE001\",START-DATE=\"2027-01-01T23:14:44.301Z\",PLANNED-DURATION=30.000,SCTE35-OUT=0xFC3000\n#EXT-X-PROGRAM-DATE-TIME:2027-01-01T23:14:44.301Z\n#EXTINF:12.500,\n74.ts\n#EXT-X-PROGRAM-DATE-TIME:2027-01-01T23:14:56.801Z\n#EXTINF:12.500,\n75.ts\n#EXT-X-PROGRAM-DATE-TIME:2027-01-01T23:15:09.301Z\n#EXTINF:8.333,\n76.ts\n#EXT-X-DATERANGE:ID=\"EXAMPLE001\",START-DATE=\"2027-01-01T23:14:44.301Z\",END-DATE=\"2027-01-01T23:15:17.634Z\",DURATION=33.333,SCTE35-IN=0xFC3000\n#EXT-X-PROGRAM-DATE-TIME:2027-01-01T23:15:17.634Z\n#EXTINF:12.500,\n77.ts\n#EXT-X-ENDLIST\n",
+      "expected": {
+        "vod_state": "available",
+        "alternate_audio_mixes": 0,
+        "audio_only_duplicate": true,
+        "scte35_cues": 2,
+        "discontinuities": 0,
+        "pdt_jump_seconds": 0.0
+      }
+    },
+    {
+      "name": "live_to_offline_same_recording_url",
+      "channel_id": 100006,
+      "broadcast_id": "00000000-0000-7000-8000-000000000006",
+      "channel_vod_enabled": true,
+      "single_video_http": 200,
+      "live_recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2027/1/2/00/03/rec/media/hls/master.m3u8",
+      "single_video_entry": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "is_live": false,
+        "status": "public",
+        "duration": 4292,
+        "start_time": "2027-01-02T00:03:05Z",
+        "end_time": "2027-01-02T01:16:09Z",
+        "recording_url": "https://stream.kick.com/example/ivs/v1/0/ch/2027/1/2/00/03/rec/media/hls/master.m3u8"
+      },
+      "vod_media_m3u8": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:11\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PROGRAM-DATE-TIME:2027-01-02T00:03:02.622Z\n#EXTINF:10.050,\n0.ts\n#EXT-X-PROGRAM-DATE-TIME:2027-01-02T01:14:23.672Z\n#EXTINF:10.201,\n411.ts\n#EXT-X-ENDLIST\n",
+      "expected": {
+        "vod_state": "available",
+        "same_recording_url": true,
+        "has_endlist_while_live": false,
+        "end_grace_seconds": 95.127
+      }
+    }
+  ]
+}
