@@ -763,12 +763,7 @@ impl ArchiveWriter {
         }
     }
 
-    fn stage_job_inner<R: Read>(
-        &mut self,
-        journal: &mut Journal,
-        reader: R,
-        job: &JobSpec,
-    ) -> Result<StagedJob> {
+    fn ensure_appendable(&self, journal: &Journal) -> Result<()> {
         if self.state.as_ref().is_some_and(|s| s.finalized) {
             return Err(Box::new(ArchiveError::AlreadyFinalized));
         }
@@ -782,6 +777,16 @@ impl ArchiveWriter {
             )
             .into());
         }
+        Ok(())
+    }
+
+    fn stage_job_inner<R: Read>(
+        &mut self,
+        journal: &mut Journal,
+        reader: R,
+        job: &JobSpec,
+    ) -> Result<StagedJob> {
+        self.ensure_appendable(journal)?;
         if job.source_span_us.start < 0 || job.source_span_us.is_empty() {
             return Err(Box::new(ArchiveError::NonContiguousJob(
                 "invalid empty or negative source span".into(),
@@ -1565,9 +1570,7 @@ impl ArchiveWriter {
             .state
             .clone()
             .ok_or("cannot finalize an archive with no committed jobs")?;
-        if state.finalized {
-            return Err(Box::new(ArchiveError::AlreadyFinalized));
-        }
+        self.ensure_appendable(journal)?;
         let cues = journal.archive_cues(&self.stream)?;
         let jobs = journal.archive_jobs(&self.stream)?;
 
@@ -2485,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_finalize_rollback_keeps_header_journal_pending() -> Result<()> {
+    fn pending_header_patch_blocks_finalize_retry() -> Result<()> {
         let dir = tempdir()?;
         let mut journal = Journal::create(dir.path(), sample_recording())?;
         let mkv = minimal_mkv_bytes()?;
@@ -2501,10 +2504,6 @@ mod tests {
             },
         )?;
         let tail_start = writer.committed_bytes();
-        let path = writer.path().to_path_buf();
-
-        // Mark HeaderPatching pending and swap the writer's file handle to read-only so
-        // both finalization writes AND rollback restoration/truncation fail with EBADF.
         journal.set_archive_header_journal(
             &ArchiveHeaderJournal {
                 stream: "main".into(),
@@ -2514,9 +2513,6 @@ mod tests {
             },
             false,
         )?;
-        let _ = writer.file.unlock();
-        writer.file = LockedFile::lock(File::open(&path)?, "main")?;
-
         assert!(
             writer
                 .finalize(&mut journal, &FinalizeOptions::default())
