@@ -86,8 +86,7 @@
       };
 
       devShells.x86_64-linux.ci = pkgs.mkShell (playback // {
-        packages = workspaceTools ++ desktopTools ++ [ python pkgs.dejavu_fonts pkgs.ffmpeg ];
-        EPHEMERA_BENCHMARK_FONT = benchmarkFont;
+        packages = workspaceTools ++ desktopTools ++ [ python pkgs.ffmpeg ];
       });
 
       # The physical playback check uses the host compositor and sound server.

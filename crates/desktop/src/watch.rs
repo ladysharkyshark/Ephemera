@@ -150,7 +150,9 @@ impl Watch {
         let at_edge = m.position.near_live(&m.session, m.at_edge);
         if m.at_edge != at_edge {
             m.at_edge = at_edge;
-            self.apply_rate();
+            if m.session.detail.recording.growing {
+                self.apply_rate();
+            }
         }
     }
 
