@@ -256,3 +256,30 @@ The clock fixture crosses seven seconds of permanent loss and an unresolved
 four-second hole. Neither can contribute messages to the next frame, even
 with a delay adjustment. Additional cases cover tied event timestamps,
 stale requests, a room clear and reopening older watch state.
+
+## Archival encoding benchmarks (#14)
+
+See [archival encoding profiles and capacity](../docs/archival-profiles.md) for
+the target Ryzen 5 2600 hardware measurements comparing CPU SVT-AV1 and x265
+across real ~2-minute talking, gameplay, small-text (1080p60), and 1080p30
+clips, hardware-encoder probe verification, 2- and 3-worker concurrency
+results, daily backlog guidance, and the recommended defaults for progressive
+archival (#15).
+
+Run the offline smoke verification and linter in the pinned Kick shell:
+
+```sh
+nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/archival_benchmark.py --self-test
+nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/archival_benchmark.py --smoke --vmaf
+nix develop --quiet --no-update-lock-file .#kick --command \
+  ruff check experiments/archival_benchmark.py
+```
+
+The [benchmark harness](archival_benchmark.py) uses only the Python standard
+library and FFmpeg/FFprobe. Pass `--input name=path` for real ~2-minute
+random-access-aligned captures or `--generate-synthetic` for an offline
+synthetic corpus, `--probe-hw` to test VAAPI/NVENC/QSV availability, and
+`--concurrency 2,3 --threads-per-worker 3` to measure multi-worker throughput
+and peak RSS.

@@ -392,10 +392,32 @@ def run(binary, base, api, start_growth, fps):
             assert storage["filesystems"][0]["forecast_bytes"] == 0
             wait(lambda: progress().get("finished"), "end of recording")
             wait(lambda: frame() == 14 * fps - 1, "final frame", 2)
+            # scaletempo logs `<scaletempoN> Our latency: 0:00:00.050000000`
+            # only when pitch-preserving scaling (rate != 1.0) is active.
+            live_tail_log = [
+                line
+                for line in (root / "desktop.log")
+                .read_text(errors="replace")
+                .splitlines()
+                if f" {player.pid} " in line and "<scaletempo1>" in line
+            ]
+            assert live_tail_log and all(
+                "0:00:00.050000000" not in line for line in live_tail_log
+            ), f"live edge unexpectedly flushed to catch-up rate when broadcast ended: {live_tail_log}"
             key("Escape")
             button("finished", 1096, 290)
             click(1061, 304)
             wait(lambda: 0 < frame() < 2 * fps, "replay")
+            replay_log = [
+                line
+                for line in (root / "desktop.log")
+                .read_text(errors="replace")
+                .splitlines()
+                if f" {player.pid} " in line and "<scaletempo2>" in line
+            ]
+            assert any("0:00:00.050000000" in line for line in replay_log), (
+                f"replay did not restore remembered preferred rate: {replay_log}"
+            )
             key("Escape")
             button("library", 1096, 290)
             click(424, 36)

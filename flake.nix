@@ -23,6 +23,7 @@
       ];
       # Headless shells can run loopback HTTP and SSE tests with Python's standard library.
       headlessTools = workspaceTools ++ [ pkgs.python3 ];
+      benchmarkFont = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSansMono.ttf";
       gst = pkgs.gst_all_1;
       # Curiosa's Wayland sink fixes surface clipping and a shutdown race
       # in the pinned GStreamer. Build only that plugin.
@@ -69,7 +70,8 @@
       };
     in {
       devShells.x86_64-linux.kick = pkgs.mkShell {
-        packages = headlessTools ++ (with pkgs; [ firefox ffmpeg-full ruff ]);
+        packages = headlessTools ++ (with pkgs; [ dejavu_fonts firefox ffmpeg-full ruff ]);
+        EPHEMERA_BENCHMARK_FONT = benchmarkFont;
       };
 
       # Guest WebSocket capture and SQLite history work without a media runtime.
@@ -95,9 +97,10 @@
       devShells.x86_64-linux.default = pkgs.mkShell (playback // {
         packages = (with pkgs; [
           python
-          codex ffmpeg-full ruff
+          codex dejavu_fonts ffmpeg-full ruff
           gobject-introspection
         ]) ++ desktopTools ++ workspaceTools;
+        EPHEMERA_BENCHMARK_FONT = benchmarkFont;
       });
     };
 }
