@@ -356,6 +356,68 @@ fn unaligned_cuts_duplicate_audio_avoidance_and_pcm_continuity() -> Result<()> {
 }
 
 #[test]
+fn copied_aac_and_opus_keep_the_padded_packet_at_the_video_cut() -> Result<()> {
+    let dir = tempdir()?;
+    for codec in ["libopus", "aac"] {
+        let src = dir.path().join(format!("{codec}.mkv"));
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x96:r=25:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=550:r=48000:d=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                codec,
+            ])
+            .arg(&src)
+            .status()?;
+        assert!(status.success());
+
+        let mut journal = Journal::create(&dir.path().join(codec), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-i"])
+            .arg(&src)
+            .args(["-c:v", "libx264", "-c:a", "copy", "-f", "matroska", "-"]);
+        writer.commit_job_from_command(
+            &mut journal,
+            &mut cmd,
+            &JobSpec {
+                source_span_us: 0..1_000_000,
+                source_fragments: vec![codec.into()],
+                allow_gap_before: false,
+            },
+        )?;
+        assert!(
+            writer
+                .track_layout()
+                .unwrap()
+                .audio_tracks()
+                .next()
+                .unwrap()
+                .codec_delay_ns
+                > 0
+        );
+        writer.finalize(&mut journal, &FinalizeOptions::default())?;
+        let reference = decode_pcm(&src, 0)?;
+        assert_eq!(reference.len(), 48_000 * 2);
+        assert!(
+            decode_pcm(writer.path(), 0)? == reference,
+            "{codec} audio changed at cut"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn multiple_audio_tracks_and_opus_codec_delay_pcm_continuity() -> Result<()> {
     let dir = tempdir()?;
     let rec_dir = dir.path().join("rec");

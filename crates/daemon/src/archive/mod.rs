@@ -1994,7 +1994,6 @@ fn validate_audio_coverage(
     timestamp_scale_ns: u64,
     gap_tolerance_ns: i64,
 ) -> Result<()> {
-    let expected_end = i64::try_from(expected_end_ns).map_err(|_| "archive end overflow")?;
     for audio in layout.audio_tracks() {
         let kept = *kept_this_job.get(&audio.track_number).unwrap_or(&0);
         if kept == 0 {
@@ -2012,16 +2011,14 @@ fn validate_audio_coverage(
                 audio.track_number
             ))));
         };
-        let presented_end_ns = next_ns
-            .checked_add(i64::try_from(audio.codec_delay_ns)?)
-            .ok_or("audio end timestamp overflow")?;
-        // Only the packet straddling the cut may extend into the next job.
-        // Compare the start and exclusive cut in the same rounded tick domain.
-        let scale = i128::from(timestamp_scale_ns);
-        let cut = round_div_i128(expected_end_ns - i128::from(audio.codec_delay_ns), scale);
-        if last_pts >= cut {
+        // Matroska stores block timestamps before subtracting CodecDelay.
+        // Compare both edges of the final packet on the presentation timeline.
+        let delay = i128::from(audio.codec_delay_ns);
+        let presented_start_ns = i128::from(last_pts) * i128::from(timestamp_scale_ns) - delay;
+        let presented_end_ns = i128::from(next_ns) - delay;
+        if presented_start_ns >= expected_end_ns {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
-                "audio track {} has a packet at {last_pts} ticks at or beyond job end {cut}",
+                "audio track {} has a packet at {presented_start_ns} ns at or beyond job end {expected_end_ns} ns",
                 audio.track_number
             ))));
         }
@@ -2031,12 +2028,12 @@ fn validate_audio_coverage(
             .unwrap_or(25_000_000)
             .max(25_000_000)
             + gap_tolerance_ns;
-        if presented_end_ns + frame_margin_ns < expected_end {
+        if presented_end_ns + i128::from(frame_margin_ns) < expected_end_ns {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "audio track {} ends at {} ms, short of requested {} ms",
                 audio.track_number,
                 presented_end_ns / 1_000_000,
-                expected_end / 1_000_000
+                expected_end_ns / 1_000_000
             ))));
         }
     }
