@@ -28,7 +28,7 @@ use ephemerad::recording::{BroadcastId, chat_history};
 use futures_util::stream;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{kick, playback::Playback, storage};
+use crate::{encoding, kick, playback::Playback, storage};
 
 pub(crate) type Snapshot = BTreeMap<String, Subscription>;
 #[cfg(test)]
@@ -178,8 +178,19 @@ fn initial(channel: &str, enabled: bool) -> Subscription {
     }
 }
 
+#[cfg(test)]
 pub(super) fn open(
     storage: Arc<storage::Storage>,
+    client: impl monitor::Feed + Clone,
+    stop: oneshot::Receiver<()>,
+) -> std::io::Result<(Router, impl Future<Output = ()>)> {
+    let encoding = encoding::Encoding::disabled(storage.clone());
+    open_with_encoding(storage, encoding, client, stop)
+}
+
+pub(super) fn open_with_encoding(
+    storage: Arc<storage::Storage>,
+    encoding: Arc<encoding::Encoding>,
     client: impl monitor::Feed + Clone,
     mut stop: oneshot::Receiver<()>,
 ) -> std::io::Result<(Router, impl Future<Output = ()>)> {
@@ -192,6 +203,7 @@ pub(super) fn open(
     let (updates, current) = watch::channel(snapshot);
     let (commands, mut requests) = mpsc::channel::<Command>(32);
     let playback = Playback::new(directory.clone(), current.clone());
+    let encoder_view = current.clone();
     let app = Router::new()
         .route("/subscriptions", get(list).post(create))
         .route(
@@ -207,9 +219,12 @@ pub(super) fn open(
             current,
             storage: storage.clone(),
         })
-        .merge(playback.clone().router());
+        .merge(playback.clone().router())
+        .merge(encoding.clone().router());
 
     let manage = async move {
+        let (enc_stop_tx, enc_stop_rx) = watch::channel(false);
+        let encoder_task = tokio::spawn(encoding.run(encoder_view, enc_stop_rx));
         let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
         let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
         let start = |channel: &str| {
@@ -325,9 +340,11 @@ pub(super) fn open(
             let _ = reply.send(response);
         }
         drop(requests);
+        let _ = enc_stop_tx.send(true);
         for worker in workers.into_values() {
             worker.stop().await;
         }
+        let _ = encoder_task.await;
         if let Some(task) = maintenance {
             let _ = task.await;
         }

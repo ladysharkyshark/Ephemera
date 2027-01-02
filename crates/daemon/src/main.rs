@@ -1,3 +1,4 @@
+mod encoding;
 mod kick;
 mod playback;
 mod storage;
@@ -30,6 +31,8 @@ struct Config {
     archive_dir: PathBuf,
     #[serde(default)]
     storage: storage::Policy,
+    #[serde(default)]
+    encoding: encoding::Policy,
 }
 
 fn default_listen() -> SocketAddr {
@@ -94,7 +97,9 @@ async fn run(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>
     }
     let (stop, stopped) = oneshot::channel();
     let storage = storage::Storage::new(config.archive_dir, config.storage)?;
-    let (app, manage) = subscriptions::open(storage, kick::client()?, stopped)?;
+    let encoding = encoding::Encoding::new(storage.clone(), config.encoding)?;
+    let (app, manage) =
+        subscriptions::open_with_encoding(storage, encoding, kick::client()?, stopped)?;
     let app = app.route(
         "/health",
         get(async || {
@@ -146,5 +151,13 @@ mod tests {
             toml::from_str(include_str!("../../../ephemera.example.toml")).unwrap();
         assert_eq!(config.listen, default_listen());
         assert_eq!(config.archive_dir, Path::new("recordings"));
+        assert_eq!(
+            config.encoding.default_profile,
+            ephemera_api::encoding::ArchivalProfile::Balanced
+        );
+        assert_eq!(config.encoding.max_workers, 1);
+        assert_eq!(config.encoding.target_job_seconds, 120);
+        assert_eq!(config.encoding.nice, 10);
+        assert!(!config.encoding.paused);
     }
 }

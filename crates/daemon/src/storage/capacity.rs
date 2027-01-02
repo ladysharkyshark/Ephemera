@@ -294,6 +294,30 @@ impl Storage {
         }))
     }
 
+    /// Reserve disk write headroom for a background archival encode without
+    /// encroaching on `minimum_free_bytes` or any active broadcast's capture
+    /// forecast. Returns `Ok(None)` when encoding must defer to capture.
+    pub fn try_encode_writing(self: &Arc<Self>, bytes: u64) -> io::Result<Option<EncodeWriting>> {
+        let bytes = bytes.saturating_add(128 * 1024);
+        let mut state = self.state.lock().unwrap();
+        let free = self.available()?;
+        let forecasts = state.live.values().copied().fold(0u64, u64::saturating_add);
+        let needed = self
+            .media
+            .minimum
+            .saturating_add(forecasts)
+            .saturating_add(state.writing)
+            .saturating_add(bytes);
+        if free < needed {
+            return Ok(None);
+        }
+        state.writing = state.writing.saturating_add(bytes);
+        Ok(Some(EncodeWriting {
+            storage: self.clone(),
+            bytes,
+        }))
+    }
+
     fn interrupt(&self, channel: &str, id: &str) {
         let mut state = self.state.lock().unwrap();
         if state
@@ -453,5 +477,17 @@ pub(crate) struct Writing<'a> {
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
         self.reservation.storage.state.lock().unwrap().writing -= self.bytes;
+    }
+}
+
+pub(crate) struct EncodeWriting {
+    storage: Arc<Storage>,
+    bytes: u64,
+}
+
+impl Drop for EncodeWriting {
+    fn drop(&mut self) {
+        let mut state = self.storage.state.lock().unwrap();
+        state.writing = state.writing.saturating_sub(self.bytes);
     }
 }

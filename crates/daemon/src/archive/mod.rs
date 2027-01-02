@@ -515,9 +515,19 @@ fn open_or_create_intent_file(
     let marker = intent_marker(journal, stream, file_name, file.metadata()?.ino());
     fsetxattr(&*file, INTENT_MARKER, &marker, XattrFlags::CREATE)?;
     file.sync_all()?;
-    journal.record_archive_intent(stream, file_name)?;
-    linkat(&*file, "", &directory, file_name, AtFlags::EMPTY_PATH)?;
-    directory.sync_all()?;
+    journal.record_archive_intent_and_publish(
+        stream,
+        file_name,
+        || {
+            linkat(&*file, "", &directory, file_name, AtFlags::EMPTY_PATH)?;
+            directory.sync_all()?;
+            Ok(())
+        },
+        || {
+            let _ = rustix::fs::unlinkat(&directory, file_name, AtFlags::empty());
+            let _ = directory.sync_all();
+        },
+    )?;
     Ok((file, true))
 }
 

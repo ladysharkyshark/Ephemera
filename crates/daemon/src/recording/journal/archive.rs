@@ -271,6 +271,23 @@ impl Journal {
     /// Persist ownership intent BEFORE creating a brand-new MKV file on disk.
     /// Rejects conflicting stream/file ownership in the same immediate transaction.
     pub fn record_archive_intent(&mut self, stream: &str, file_name: &str) -> Result<()> {
+        self.record_archive_intent_and_publish(stream, file_name, || Ok(()), || {})
+    }
+
+    /// Persist ownership intent and publish its directory entry inside one
+    /// `IMMEDIATE` SQLite transaction so concurrent `finish_recording` checks
+    /// never observe an intent row before its linked inode exists on disk.
+    pub fn record_archive_intent_and_publish<P, C>(
+        &mut self,
+        stream: &str,
+        file_name: &str,
+        publish: P,
+        rollback_publish: C,
+    ) -> Result<()>
+    where
+        P: FnOnce() -> Result<()>,
+        C: FnOnce(),
+    {
         validate_label(stream)?;
         validate_archive_file_name(file_name)?;
         let tx = self
@@ -293,7 +310,11 @@ impl Journal {
             if existing_file != file_name {
                 return Err("archive stream already has an intent for another file".into());
             }
-            tx.commit()?;
+            publish()?;
+            if let Err(err) = tx.commit() {
+                rollback_publish();
+                return Err(err.into());
+            }
             return Ok(());
         }
         if let Some(owner) = tx
@@ -311,7 +332,11 @@ impl Journal {
             "INSERT INTO archive_intents (stream, file_name) VALUES (?1, ?2)",
             params![stream, file_name],
         )?;
-        tx.commit()?;
+        publish()?;
+        if let Err(err) = tx.commit() {
+            rollback_publish();
+            return Err(err.into());
+        }
         Ok(())
     }
 

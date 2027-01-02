@@ -33,6 +33,8 @@ Content-Length: 30
 | `DELETE /subscriptions/kick/xqc` | Stops monitoring, removes the subscription and returns 204. Existing recordings remain on disk. |
 | `GET /events` | Opens a server-sent event stream with an immediate snapshot and subsequent changes. |
 | `GET /storage` | Reports space forecasts, retention, protection reasons and missed capture intervals. |
+| `GET /encoding` | Reports [progressive archival encoding](encoding.md) throughput, pending hours, failures and retries. |
+| `PATCH /encoding` | Pauses or resumes background encoding and updates worker limits or per-channel profiles. |
 | `GET /recordings` | Lists growing and completed recordings, including those from removed subscriptions. |
 | `POST /recordings/kick/{broadcast_id}/playback` | Opens a [source playback session](playback.md) with seekable ranges and DASH manifests. |
 | `GET /recordings/kick/{broadcast_id}/chat?start_us=0&end_us=60000000` | Reads the first minute of [chat history](chat.md#read-a-time-range), including moderation events and gaps. |
