@@ -1808,6 +1808,12 @@ fn validate_video_coverage(
     let job_end_ticks = round_div_i128(archive_origin_ns + job_duration_ns, scale);
     let expected_ticks = round_div_i128(job_duration_ns, scale);
 
+    if sorted[0].0 < archive_origin_ticks {
+        return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+            "video track {} starts at {} ticks before job start {archive_origin_ticks}",
+            video_track.track_number, sorted[0].0
+        ))));
+    }
     // Every video frame must start strictly before the job's exclusive end so
     // it can never duplicate or overlap the first frame of the following job.
     let last_pts = sorted.last().unwrap().0;

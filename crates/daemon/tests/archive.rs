@@ -2936,6 +2936,26 @@ fn multi_video_initial_layout_validates_every_video_track() -> Result<()> {
         )?;
         let out = writer.commit_job_from_reader(&mut journal, Cursor::new(stream), &spec)?;
         assert_eq!(out.cluster_count, 1);
+
+        // The next secondary keyframe would duplicate the previous frame at 120 ms.
+        let mut blocks = Vec::new();
+        for i in 0..4 {
+            blocks.push((1, 40 + i * 40, 0x80));
+            blocks.push((2, i * 40, 0x80));
+        }
+        let stream = build_synthetic_mkv(&tracks_2v, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 160_000..320_000,
+                    source_fragments: vec!["overlap".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("before job start"));
     }
     Ok(())
 }
