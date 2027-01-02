@@ -451,10 +451,14 @@ impl AudioTrackContinuity {
         let block_ns = archive_pts_ticks
             .checked_mul(scale)
             .ok_or("audio timestamp overflow")?;
-        let frame_samples = estimate_audio_samples(track, block, timestamp_scale_ns);
-        let frame_dur_ns = frame_samples
-            .map(|s| samples_to_ns(s, self.sample_rate))
-            .or_else(|| self.default_duration_ns.and_then(|d| i64::try_from(d).ok()));
+        let frame_samples =
+            estimate_audio_samples(track, block, timestamp_scale_ns).ok_or_else(|| {
+                format!(
+                    "audio track {} has unknown packet duration",
+                    self.track_number
+                )
+            })?;
+        let frame_dur_ns = samples_to_ns(frame_samples, self.sample_rate);
         let digest: [u8; 32] = Sha256::digest(&block.payload).into();
 
         // First audio packet ever written on this track: bound both leading
@@ -470,7 +474,6 @@ impl AudioTrackContinuity {
                 .into());
             }
             let max_lead_slack_ns = frame_dur_ns
-                .unwrap_or(25_000_000)
                 .max(25_000_000)
                 .checked_add(tolerance_ns)
                 .ok_or("audio lead tolerance overflow")?;
@@ -494,12 +497,8 @@ impl AudioTrackContinuity {
                     block_ns
                 };
             self.base_pts_ns = Some(base_ns);
-            self.samples_committed = frame_samples.unwrap_or(0);
-            self.expected_next_ns = if let Some(samples) = frame_samples {
-                Some(base_ns + samples_to_ns(samples, self.sample_rate))
-            } else {
-                frame_dur_ns.map(|d| base_ns + d)
-            };
+            self.samples_committed = frame_samples;
+            self.expected_next_ns = Some(base_ns + frame_dur_ns);
             self.last_pts_ticks = Some(archive_pts_ticks);
             self.packets_committed = 1;
             self.last_packet_hash = Some(digest);
@@ -515,7 +514,7 @@ impl AudioTrackContinuity {
             }
             // Incoming packet lies before the already-committed frontier.
             if block_ns < expected_ns - tolerance_ns {
-                let packet_end_ns = frame_dur_ns.map(|d| block_ns + d);
+                let packet_end_ns = block_ns.checked_add(frame_dur_ns);
                 if packet_end_ns.is_some_and(|end| end <= expected_ns + tolerance_ns) {
                     return Ok(AudioDecision::DropDuplicate);
                 }
@@ -541,10 +540,8 @@ impl AudioTrackContinuity {
                 }
                 // Explicit broadcast gap: re-anchor cleanly at the new timestamp.
                 self.base_pts_ns = Some(block_ns);
-                self.samples_committed = frame_samples.unwrap_or(0);
-                self.expected_next_ns = frame_samples
-                    .map(|s| block_ns + samples_to_ns(s, self.sample_rate))
-                    .or_else(|| frame_dur_ns.map(|d| block_ns + d));
+                self.samples_committed = frame_samples;
+                self.expected_next_ns = Some(block_ns + frame_dur_ns);
                 self.last_pts_ticks = Some(archive_pts_ticks);
                 self.packets_committed += 1;
                 self.last_packet_hash = Some(digest);
@@ -554,12 +551,12 @@ impl AudioTrackContinuity {
             // Continuous cut! Snap output PTS to exact sample-accumulated tick so
             // unaligned video cut rounding never introduces millisecond drift.
             let snapped_ticks = round_div_i128(i128::from(expected_ns), i128::from(scale));
-            if let (Some(base_ns), Some(samples)) = (self.base_pts_ns, frame_samples) {
-                self.samples_committed = self.samples_committed.saturating_add(samples);
+            if let Some(base_ns) = self.base_pts_ns {
+                self.samples_committed = self.samples_committed.saturating_add(frame_samples);
                 self.expected_next_ns =
                     Some(base_ns + samples_to_ns(self.samples_committed, self.sample_rate));
-            } else if let Some(dur) = frame_dur_ns {
-                self.expected_next_ns = Some(expected_ns + dur);
+            } else {
+                self.expected_next_ns = Some(expected_ns + frame_dur_ns);
             }
             self.last_pts_ticks = Some(snapped_ticks);
             self.packets_committed += 1;
@@ -598,19 +595,16 @@ impl AudioTrackContinuity {
                 .into());
             }
             let snapped = round_div_i128(i128::from(expected_ns), i128::from(scale));
-            if let (Some(base_ns), Some(samples)) = (self.base_pts_ns, frame_samples) {
-                self.samples_committed = self.samples_committed.saturating_add(samples);
+            if let Some(base_ns) = self.base_pts_ns {
+                self.samples_committed = self.samples_committed.saturating_add(frame_samples);
                 self.expected_next_ns =
                     Some(base_ns + samples_to_ns(self.samples_committed, self.sample_rate));
-            } else if let Some(dur) = frame_dur_ns {
-                self.expected_next_ns = Some(expected_ns + dur);
             } else {
-                self.expected_next_ns = None;
+                self.expected_next_ns = Some(expected_ns + frame_dur_ns);
             }
             snapped
         } else {
-            self.expected_next_ns = frame_dur_ns.map(|d| block_ns + d);
-            archive_pts_ticks
+            return Err("missing previous audio packet duration".into());
         };
 
         self.last_pts_ticks = Some(output_ticks);

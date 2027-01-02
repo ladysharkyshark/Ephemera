@@ -3257,6 +3257,27 @@ fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result
         ));
     }
 
+    // A later valid endpoint cannot establish continuity for a malformed packet.
+    {
+        let mut journal = Journal::create(&dir.path().join("pcm-malformed"), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<_> = (0..25).map(|i| (1, i * 40, 0x80, &v_payload[..])).collect();
+        blocks.extend([(2, 0, 0x80, &[0x55][..]), (2, 980, 0x80, &pcm_20ms[..])]);
+        let stream = build_synthetic_mkv_with_payloads(&tracks_pcm, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["malformed".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown packet duration"));
+    }
+
     // 2. Full 1s PCM without DefaultDuration (50 x 20 ms packets) -> derives coverage and succeeds!
     {
         let rec_dir = dir.path().join("pcm-full");
@@ -3328,7 +3349,7 @@ fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result
             .expect_err("audio track whose packet duration cannot be established must be rejected");
         assert!(matches!(
             err.downcast_ref::<ArchiveError>(),
-            Some(ArchiveError::IncompleteCoverage(_))
+            Some(ArchiveError::AudioContinuity(_))
         ));
     }
     Ok(())
