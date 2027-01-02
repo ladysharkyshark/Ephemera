@@ -1290,6 +1290,7 @@ impl ArchiveWriter {
             &work_audio,
             &audio_kept_this_job,
             next_committed_archive_ns,
+            timestamp_scale_ns,
             self.config.audio_gap_tolerance_ns,
         )?;
 
@@ -1320,6 +1321,7 @@ impl ArchiveWriter {
                 &comp.audio_state,
                 &comp.audio_kept_this_job,
                 comp.archive_origin_ns + job_duration_ns,
+                timestamp_scale_ns,
                 self.config.audio_gap_tolerance_ns,
             )?;
             if comp.cluster_count == 0 {
@@ -1921,6 +1923,7 @@ fn validate_audio_coverage(
     audio_state: &BTreeMap<u64, AudioTrackContinuity>,
     kept_this_job: &HashMap<u64, u64>,
     expected_end_ns: i128,
+    timestamp_scale_ns: u64,
     gap_tolerance_ns: i64,
 ) -> Result<()> {
     let expected_end = i64::try_from(expected_end_ns).map_err(|_| "archive end overflow")?;
@@ -1932,9 +1935,9 @@ fn validate_audio_coverage(
                 audio.track_number
             ))));
         }
-        let Some(next_ns) = audio_state
+        let Some((next_ns, last_pts)) = audio_state
             .get(&audio.track_number)
-            .and_then(|cont| cont.expected_next_ns)
+            .and_then(|cont| cont.expected_next_ns.zip(cont.last_pts_ticks))
         else {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "audio track {} coverage cannot be established (unknown packet duration)",
@@ -1944,6 +1947,16 @@ fn validate_audio_coverage(
         let presented_end_ns = next_ns
             .checked_add(i64::try_from(audio.codec_delay_ns)?)
             .ok_or("audio end timestamp overflow")?;
+        // Only the packet straddling the cut may extend into the next job.
+        // Compare the start and exclusive cut in the same rounded tick domain.
+        let scale = i128::from(timestamp_scale_ns);
+        let cut = round_div_i128(expected_end_ns - i128::from(audio.codec_delay_ns), scale);
+        if last_pts >= cut {
+            return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                "audio track {} has a packet at {last_pts} ticks at or beyond job end {cut}",
+                audio.track_number
+            ))));
+        }
         let frame_margin_ns = audio
             .default_duration_ns
             .and_then(|d| i64::try_from(d).ok())

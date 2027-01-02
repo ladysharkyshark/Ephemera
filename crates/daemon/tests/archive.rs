@@ -3280,6 +3280,26 @@ fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result
         assert!(err.to_string().contains("unknown packet duration"));
     }
 
+    {
+        let mut journal = Journal::create(&dir.path().join("pcm-overrun"), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<_> = (0..25).map(|i| (1, i * 40, 0x80, &v_payload[..])).collect();
+        blocks.extend((0..100).map(|i| (2, i * 20, 0x80, &pcm_20ms[..])));
+        let stream = build_synthetic_mkv_with_payloads(&tracks_pcm, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["overrun".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("beyond job end"));
+    }
+
     // 2. Full 1s PCM without DefaultDuration (50 x 20 ms packets) -> derives coverage and succeeds!
     {
         let rec_dir = dir.path().join("pcm-full");
