@@ -1075,6 +1075,7 @@ def _run_concurrent_commands(
     out_paths: list[Path],
     grace_seconds: float = 2.0,
     spawned_pids_out: list[int] | None = None,
+    keep_outputs: bool = False,
 ) -> tuple[float, int, list[tuple[float, float, str]]]:
     """Launch commands concurrently, sample live RSS, and reap all workers on failure.
 
@@ -1104,6 +1105,7 @@ def _run_concurrent_commands(
             for _ in range(workers)
         ]
         t0 = time.monotonic()
+        succeeded = False
         try:
             for i, (cmd, ef) in enumerate(zip(cmds, err_files)):
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
@@ -1129,6 +1131,7 @@ def _run_concurrent_commands(
                 if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
                     raise RuntimeError(f"Concurrent worker {i} failed:\n{stderr}")
                 results[i] = (worker_elapsed, rusage.ru_maxrss / 1024.0, stderr)
+            succeeded = True
         finally:
             stop_sampling.set()
             if sampler_thread is not None:
@@ -1136,8 +1139,9 @@ def _run_concurrent_commands(
             _terminate_and_reap(remaining, grace_seconds=grace_seconds)
             with active_pids_lock:
                 active_pids.clear()
-            for p in out_paths:
-                p.unlink(missing_ok=True)
+            if not (succeeded and keep_outputs):
+                for p in out_paths:
+                    p.unlink(missing_ok=True)
 
     batch_wall_s = time.monotonic() - t0
     return batch_wall_s, peak_live_rss_kib, [r for r in results if r is not None]
@@ -1151,6 +1155,7 @@ def benchmark_concurrent(
     workers: int,
     threads_per_worker: int | None,
     out_dir: Path,
+    keep_outputs: bool = False,
 ) -> dict[str, object]:
     """Run `workers` simultaneous encode jobs and measure aggregate throughput & RSS."""
     del ffprobe  # reserved for callers passing consistent tool handles
@@ -1176,7 +1181,7 @@ def benchmark_concurrent(
     ]
 
     batch_wall_s, peak_live_rss_kib, worker_runs = _run_concurrent_commands(
-        cmds, out_paths
+        cmds, out_paths, keep_outputs=keep_outputs
     )
     per_worker: list[dict[str, object]] = []
     observed_lps: list[int] = []
@@ -1578,6 +1583,7 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
                 [out0, out1],
                 grace_seconds=0.15,
                 spawned_pids_out=spawned_mid,
+                keep_outputs=True,
             )
         except RuntimeError:
             pass
@@ -1735,6 +1741,25 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
         assert sentinel.read_bytes() == b"DO_NOT_OVERWRITE"
         assert len(list(safe_out_dir.glob("*.mkv"))) == 1
         print("self-test clip-label-path-safety: PASS")
+
+        concurrent_dir = root / "concurrent"
+        concurrent_dir.mkdir()
+        for keep in (True, False):
+            benchmark_concurrent(
+                ffmpeg,
+                ffprobe,
+                DEFAULT_PROFILES["x265-veryfast-crf28"],
+                [("clip", mp4_ref, mp4_info)],
+                workers=1,
+                threads_per_worker=1,
+                out_dir=concurrent_dir,
+                keep_outputs=keep,
+            )
+            outputs = list(concurrent_dir.glob("*.mkv"))
+            assert len(outputs) == int(keep)
+            if keep:
+                assert outputs[0].stat().st_size > 0
+        print("self-test concurrent-output-retention: PASS")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1905,6 +1930,7 @@ def main(argv: list[str] | None = None) -> int:
                     workers=workers,
                     threads_per_worker=tpw,
                     out_dir=out_dir,
+                    keep_outputs=args.keep_outputs,
                 )
                 report["concurrent_runs"].append(cres)
                 print(
