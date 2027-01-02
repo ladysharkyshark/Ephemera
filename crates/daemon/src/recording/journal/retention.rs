@@ -14,15 +14,48 @@ pub struct OwnedRecording {
 
 /// Called under the directory lease after the last media and chat commits.
 pub fn finish_recording(directory: &Path, expected: &BroadcastId, utc_us: i64) -> Result<()> {
-    let db = connect(directory, false)?;
-    if journal_version(&db)? != VERSION {
+    let mut db = connect(directory, false)?;
+    let version = journal_version(&db)?;
+    if version != VERSION {
         return Err("cannot finish an older journal".into());
     }
-    Journal::read_recording(&db, expected)?;
-    db.execute(
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    Journal::read_recording(&tx, expected)?;
+    if version >= 6 {
+        let orphaned: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT stream, file_name FROM archive_intents
+                 WHERE stream NOT IN (SELECT stream FROM archive_streams)",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .filter_map(|(stream, file_name)| {
+                    if validate_archive_file_name(&file_name).is_ok()
+                        && matches!(
+                            directory.join(&file_name).symlink_metadata(),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                    {
+                        Some(stream)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for stream in orphaned {
+            tx.execute("DELETE FROM archive_intents WHERE stream = ?1", [stream])?;
+        }
+    }
+    tx.execute(
         "UPDATE recording SET completed_utc_us = ?1 WHERE singleton = 1",
         [utc_us],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

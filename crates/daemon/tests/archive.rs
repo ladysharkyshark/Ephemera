@@ -3589,3 +3589,642 @@ fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn aborted_new_companion_intent_reconciles_before_completion() -> Result<()> {
+    let dir = tempdir()?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+    let mut tracks_v1_v2 = tracks_v1.clone();
+    tracks_v1_v2.extend(video_track_entry(2, Some(40_000_000))?);
+
+    // 1. Abort staged companion job, retry without optional companion, finalize & finish.
+    {
+        let rec_dir = dir.path().join("retry-without-companion");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(job0),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+
+        let job1_with_comp = build_synthetic_mkv(
+            &tracks_v1_v2,
+            0,
+            &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+        )?;
+        let spec1 = JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        };
+        let staged =
+            writer.stage_job_from_reader(&mut journal, Cursor::new(job1_with_comp), &spec1)?;
+        writer.abort_staged(staged)?;
+
+        let job1_main_only = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        writer.commit_job_from_reader(&mut journal, Cursor::new(job1_main_only), &spec1)?;
+        let report = writer.finalize(&mut journal, &FinalizeOptions::default())?;
+        drop(writer);
+        drop(journal);
+
+        ephemerad::recording::finish_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        let owned = ephemerad::recording::owned_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        assert_eq!(owned.archives.len(), 1);
+        assert_eq!(owned.archives["archive.mkv"], report.final_bytes);
+        assert!(!rec_dir.join("companion-video-2-und.mkv").exists());
+    }
+
+    // 2. Abort staged companion on final job, then finalize directly with no further commits.
+    {
+        let rec_dir = dir.path().join("finalize-after-abort");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(job0),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let job1_with_comp = build_synthetic_mkv(
+            &tracks_v1_v2,
+            0,
+            &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+        )?;
+        let staged = writer.stage_job_from_reader(
+            &mut journal,
+            Cursor::new(job1_with_comp),
+            &JobSpec {
+                source_span_us: 80_000..160_000,
+                source_fragments: vec!["seg-1".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        writer.abort_staged(staged)?;
+
+        let report = writer.finalize(&mut journal, &FinalizeOptions::default())?;
+        drop(writer);
+        drop(journal);
+
+        ephemerad::recording::finish_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        let owned = ephemerad::recording::owned_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        assert_eq!(owned.archives.len(), 1);
+        assert_eq!(owned.archives["archive.mkv"], report.final_bytes);
+        assert!(!rec_dir.join("companion-video-2-und.mkv").exists());
+    }
+
+    // 3. Abort staged companion and finish recording directly without finalizing.
+    {
+        let rec_dir = dir.path().join("finish-after-abort-without-finalize");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(job0),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let main_bytes = writer.committed_bytes();
+        let job1_with_comp = build_synthetic_mkv(
+            &tracks_v1_v2,
+            0,
+            &[(1, 0, 0x80), (2, 0, 0x80), (1, 40, 0x00), (2, 40, 0x00)],
+        )?;
+        let staged = writer.stage_job_from_reader(
+            &mut journal,
+            Cursor::new(job1_with_comp),
+            &JobSpec {
+                source_span_us: 80_000..160_000,
+                source_fragments: vec!["seg-1".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        writer.abort_staged(staged)?;
+        assert!(!rec_dir.join("companion-video-2-und.mkv").exists());
+        drop(writer);
+        drop(journal);
+
+        ephemerad::recording::finish_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        let owned = ephemerad::recording::owned_recording(
+            &rec_dir,
+            &test_recording().broadcast,
+            START_UTC + 20,
+        )?;
+        assert_eq!(owned.archives.len(), 1);
+        assert_eq!(owned.archives["archive.mkv"], main_bytes);
+    }
+
+    // 4. Failed stage creating a new companion reconciles on main finalize, while a foreign
+    //    replacement at the intent path is never unlinked and still blocks retention.
+    {
+        let rec_dir = dir.path().join("failed-stage-then-finalize");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let job0 = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(job0),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let bad_comp = build_synthetic_mkv(&tracks_v1_v2, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        assert!(
+            writer
+                .stage_job_from_reader(
+                    &mut journal,
+                    Cursor::new(bad_comp),
+                    &JobSpec {
+                        source_span_us: 80_000..160_000,
+                        source_fragments: vec!["seg-1-bad".into()],
+                        allow_gap_before: false,
+                    },
+                )
+                .is_err()
+        );
+        writer.finalize(&mut journal, &FinalizeOptions::default())?;
+        assert!(!rec_dir.join("companion-video-2-und.mkv").exists());
+        assert!(journal.archive_intent("companion-video-2-und")?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn returning_companion_track_preserves_timeline_alignment_and_duration() -> Result<()> {
+    let dir = tempdir()?;
+    let tracks_v1 = video_track_entry(1, Some(40_000_000))?;
+    let mut tracks_with_companions = tracks_v1.clone();
+    tracks_with_companions.extend(video_track_entry(2, Some(40_000_000))?);
+    tracks_with_companions.extend(audio_track_entry(
+        3,
+        "A_PCM/INT/LIT",
+        48_000.0,
+        1,
+        Some(16),
+        None,
+        None,
+    )?);
+
+    let v_payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let pcm_20ms = vec![0x55u8; 960 * 2];
+
+    let rec_dir = dir.path().join("returning-companion");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let cfg = ArchiveConfig {
+        late_track_policy: LateTrackPolicy::IsolateCompanion,
+        ..ArchiveConfig::default()
+    };
+    let mut writer = ArchiveWriter::open(&mut journal, cfg.clone())?;
+
+    // Job 0 (0..80 ms): main only.
+    let main_only = build_synthetic_mkv(&tracks_v1, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(main_only.clone()),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    let with_comp_blocks = [
+        (1u64, 0i16, 0x80u8, &v_payload[..]),
+        (2, 0, 0x80, &v_payload[..]),
+        (3, 0, 0x80, &pcm_20ms[..]),
+        (3, 20, 0x80, &pcm_20ms[..]),
+        (1, 40, 0x00, &v_payload[..]),
+        (2, 40, 0x00, &v_payload[..]),
+        (3, 40, 0x80, &pcm_20ms[..]),
+        (3, 60, 0x80, &pcm_20ms[..]),
+    ];
+    let with_companions =
+        build_synthetic_mkv_with_payloads(&tracks_with_companions, 0, &with_comp_blocks)?;
+
+    // Job 1 (80..160 ms): video + audio companions appear at companion ticks 0..80.
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(with_companions.clone()),
+        &JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    // Job 2 (160..240 ms): companions disappear while main advances continuously.
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(main_only),
+        &JobSpec {
+            source_span_us: 160_000..240_000,
+            source_fragments: vec!["seg-2".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    // Job 3 (240..320 ms): companions return with allow_gap_before = false; must align at 160..240!
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(with_companions),
+        &JobSpec {
+            source_span_us: 240_000..320_000,
+            source_fragments: vec!["seg-3".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    writer.finalize(&mut journal, &FinalizeOptions::default())?;
+
+    for (stream, file) in [
+        ("companion-video-2-und", "companion-video-2-und.mkv"),
+        ("companion-audio-3-und", "companion-audio-3-und.mkv"),
+    ] {
+        let jobs = journal.archive_jobs(stream)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].archive_start_ticks, 0);
+        assert_eq!(jobs[0].archive_end_ticks, 80);
+        assert_eq!(jobs[1].archive_start_ticks, 160);
+        assert_eq!(jobs[1].archive_end_ticks, 240);
+
+        let mut comp_writer = ArchiveWriter::open_stream(&mut journal, stream, file, cfg.clone())?;
+        comp_writer.finalize(&mut journal, &FinalizeOptions::default())?;
+        let verified = verify_mkv_file(&mut File::open(comp_writer.path())?)?;
+        assert_eq!(verified.duration_ticks, Some(240.0));
+    }
+
+    let mut v_stream = ebml::EbmlStreamReader::new(
+        File::open(rec_dir.join("companion-video-2-und.mkv"))?,
+        1 << 20,
+        1 << 20,
+    );
+    let _ = v_stream.read_ebml_and_segment()?;
+    let mut buf = Vec::new();
+    let mut comp_v_pts = Vec::new();
+    while let Some(elem) = v_stream.next_segment_child(&mut buf)? {
+        if elem == ebml::SegmentElement::Cluster {
+            let (_, blocks) = ephemerad::archive::cluster::parse_cluster(&buf)?;
+            comp_v_pts.extend(blocks.into_iter().map(|b| b.local_pts_ticks));
+        }
+    }
+    assert_eq!(comp_v_pts, vec![0, 40, 160, 200]);
+    let comp_a_pts = probe_pts(
+        &rec_dir.join("companion-audio-3-und.mkv"),
+        "a:0",
+        "packet=pts",
+    )?;
+    assert_eq!(comp_a_pts, vec![0, 20, 40, 60, 160, 180, 200, 220]);
+    Ok(())
+}
+
+#[test]
+fn swapped_audio_mix_names_or_roles_are_rejected_across_jobs() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("swapped-mixes");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    let named_audio = |num: u64, name: &str| -> Result<Vec<u8>> {
+        let base = audio_track_entry(num, "A_PCM/INT/LIT", 48_000.0, 1, Some(16), None, None)?;
+        let mut out = mutate_track_field(&base, num, id::LANGUAGE, b"eng")?;
+        out = mutate_track_field(&out, num, id::NAME, name.as_bytes())?;
+        Ok(out)
+    };
+
+    let mut tracks_live_vod = video_track_entry(1, Some(40_000_000))?;
+    tracks_live_vod.extend(named_audio(2, "live")?);
+    tracks_live_vod.extend(named_audio(3, "vod")?);
+
+    let mut tracks_vod_live = video_track_entry(1, Some(40_000_000))?;
+    tracks_vod_live.extend(named_audio(2, "vod")?);
+    tracks_vod_live.extend(named_audio(3, "live")?);
+
+    let v_payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let pcm_40ms = vec![0x11u8; 1920 * 2];
+    let blocks = [
+        (1u64, 0i16, 0x80u8, &v_payload[..]),
+        (2, 0, 0x80, &pcm_40ms[..]),
+        (3, 0, 0x80, &pcm_40ms[..]),
+        (1, 40, 0x00, &v_payload[..]),
+        (2, 40, 0x80, &pcm_40ms[..]),
+        (3, 40, 0x80, &pcm_40ms[..]),
+    ];
+
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(build_synthetic_mkv_with_payloads(
+            &tracks_live_vod,
+            0,
+            &blocks,
+        )?),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    let err = writer
+        .commit_job_from_reader(
+            &mut journal,
+            Cursor::new(build_synthetic_mkv_with_payloads(
+                &tracks_vod_live,
+                0,
+                &blocks,
+            )?),
+            &JobSpec {
+                source_span_us: 80_000..160_000,
+                source_fragments: vec!["seg-1-swapped".into()],
+                allow_gap_before: false,
+            },
+        )
+        .expect_err("swapped 'live' and 'vod' audio track names must be rejected");
+    assert!(matches!(
+        err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::IncompatibleTracks(_))
+    ));
+    assert_eq!(journal.archive_jobs("main")?.len(), 1);
+
+    // Also reject swapped Matroska role flags (e.g. FlagOriginal vs FlagCommentary) on unnamed tracks.
+    let role_dir = dir.path().join("swapped-roles");
+    let mut r_journal = Journal::create(&role_dir, test_recording())?;
+    let mut r_writer = ArchiveWriter::open(&mut r_journal, ArchiveConfig::default())?;
+    let role_audio = |num: u64, role_id: u32| -> Result<Vec<u8>> {
+        let base = audio_track_entry(num, "A_PCM/INT/LIT", 48_000.0, 1, Some(16), None, None)?;
+        let out = mutate_track_field(&base, num, id::LANGUAGE, b"eng")?;
+        mutate_track_field(&out, num, role_id, &[1])
+    };
+    let mut tracks_orig_comm = video_track_entry(1, Some(40_000_000))?;
+    tracks_orig_comm.extend(role_audio(2, id::FLAG_ORIGINAL)?);
+    tracks_orig_comm.extend(role_audio(3, id::FLAG_COMMENTARY)?);
+    let mut tracks_comm_orig = video_track_entry(1, Some(40_000_000))?;
+    tracks_comm_orig.extend(role_audio(2, id::FLAG_COMMENTARY)?);
+    tracks_comm_orig.extend(role_audio(3, id::FLAG_ORIGINAL)?);
+
+    r_writer.commit_job_from_reader(
+        &mut r_journal,
+        Cursor::new(build_synthetic_mkv_with_payloads(
+            &tracks_orig_comm,
+            0,
+            &blocks,
+        )?),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    let role_err = r_writer
+        .commit_job_from_reader(
+            &mut r_journal,
+            Cursor::new(build_synthetic_mkv_with_payloads(
+                &tracks_comm_orig,
+                0,
+                &blocks,
+            )?),
+            &JobSpec {
+                source_span_us: 80_000..160_000,
+                source_fragments: vec!["seg-1".into()],
+                allow_gap_before: false,
+            },
+        )
+        .expect_err("swapped audio role flags must be rejected");
+    assert!(matches!(
+        role_err.downcast_ref::<ArchiveError>(),
+        Some(ArchiveError::IncompatibleTracks(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn leading_audio_start_bound_accounts_for_codec_delay_in_presentation_time() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+
+    // 5 ms Opus packets (TOC 0x88: CELT FB 5 ms mono = 240 samples @ 48 kHz) with 6.5 ms CodecDelay.
+    // A packet presenting at +0.5 ms has raw stored Matroska timestamp 0.5 + 6.5 = +7 ms!
+    let mut tracks = video_track_entry(1, Some(40_000_000))?;
+    tracks.extend(audio_track_entry(
+        2,
+        "A_OPUS",
+        48_000.0,
+        1,
+        None,
+        Some(5_000_000),
+        Some(6_500_000),
+    )?);
+    let v_payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let opus_5ms = [0x88u8, 0x01, 0x02];
+    let mut blocks = vec![
+        (1u64, 0i16, 0x80u8, &v_payload[..]),
+        (1, 40, 0x00, &v_payload[..]),
+    ];
+    for i in 0..16 {
+        blocks.push((2, 7 + i * 5, 0x80, &opus_5ms[..]));
+    }
+    let stream = build_synthetic_mkv_with_payloads(&tracks, 0, &blocks)?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(stream),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["opus-5ms".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    assert_eq!(journal.archive_jobs("main")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_cfr_video_durations_and_vfr_tail_gaps_are_strictly_bounded() -> Result<()> {
+    let dir = tempdir()?;
+
+    // 1. CFR track (DefaultDuration = 40 ms) with explicit 5 ms BlockDuration at 0 and 40 ms at 40
+    //    leaves a 35 ms uncovered interior hole [5..40) inside an 80 ms job -> must fail!
+    {
+        let mut journal = Journal::create(&dir.path().join("cfr-explicit-hole"), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let cfr_tracks = video_track_entry(1, Some(40_000_000))?;
+        let stream = build_synthetic_block_groups_mkv(
+            &cfr_tracks,
+            0,
+            &[(1, 0, true, Some(5)), (1, 40, false, Some(40))],
+        )?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..80_000,
+                    source_fragments: vec!["cfr-hole".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("CFR job with explicit 5 ms interior BlockDuration hole must fail");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+
+        // Explicit 5 ms BlockDuration on the final frame of an 80 ms CFR job must also fail.
+        let tail_short = build_synthetic_block_groups_mkv(
+            &cfr_tracks,
+            0,
+            &[(1, 0, true, Some(40)), (1, 40, false, Some(5))],
+        )?;
+        let tail_err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(tail_short),
+                &JobSpec {
+                    source_span_us: 0..80_000,
+                    source_fragments: vec!["cfr-tail-hole".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("CFR job with explicit 5 ms tail BlockDuration shortfall must fail");
+        assert!(matches!(
+            tail_err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+
+        // Complete explicit 40 ms durations pass cleanly.
+        let valid_cfr = build_synthetic_block_groups_mkv(
+            &cfr_tracks,
+            0,
+            &[(1, 0, true, Some(40)), (1, 40, false, Some(40))],
+        )?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(valid_cfr),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["cfr-ok".into()],
+                allow_gap_before: false,
+            },
+        )?;
+    }
+
+    // 2. VFR track (no DefaultDuration) 1-second job with a single 500 ms BlockDuration at 0 -> must fail!
+    {
+        let mut journal = Journal::create(&dir.path().join("vfr-500ms-of-1s"), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let vfr_tracks = video_track_entry(1, None)?;
+        let stream = build_synthetic_block_groups_mkv(&vfr_tracks, 0, &[(1, 0, true, Some(500))])?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["vfr-half".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("1s VFR job with only a single 500 ms block must fail");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+
+        // A genuinely complete 1000 ms explicit BlockDuration passes cleanly.
+        let valid_vfr =
+            build_synthetic_block_groups_mkv(&vfr_tracks, 0, &[(1, 0, true, Some(1000))])?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(valid_vfr),
+            &JobSpec {
+                source_span_us: 0..1_000_000,
+                source_fragments: vec!["vfr-full-1s".into()],
+                allow_gap_before: false,
+            },
+        )?;
+    }
+
+    // 3. VFR SimpleBlock track (no DefaultDuration, no BlockDuration) 120 ms job with only
+    //    two frames at 0 and 40 (missing final 80..120 ms frame) -> must fail!
+    {
+        let mut journal =
+            Journal::create(&dir.path().join("vfr-missing-tail-frame"), test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let vfr_tracks = video_track_entry(1, None)?;
+        let stream = build_synthetic_mkv(&vfr_tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..120_000,
+                    source_fragments: vec!["vfr-short-tail".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("120 ms VFR SimpleBlock job with only frames at 0 and 40 must fail");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+    Ok(())
+}

@@ -99,10 +99,11 @@ Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
 - **Track configuration (`tracks.rs`):** Job 0 locks `TimestampScale` and
   every `TrackEntry`'s `TrackType`, `CodecID`, `CodecPrivate`,
   `CodecDelay`, `SeekPreRoll`, video dimensions/interlacing/colour, audio
-  sample rate/output sample rate/channels/bit depth, and language tags
-  while ignoring FFmpeg's random per-run `TrackUID`. Later jobs that alter
-  or drop a locked track fail with `ArchiveError::IncompatibleTracks`,
-  leaving both the archive and original fragments untouched.
+  sample rate/output sample rate/channels/bit depth, language tags, track
+  name, and role/disposition flags while ignoring FFmpeg's random per-run
+  `TrackUID`. Later jobs that alter, swap, or drop a locked track fail with
+  `ArchiveError::IncompatibleTracks`, leaving both the archive and original
+  fragments untouched.
 - **Late tracks:** Because `Tracks` precedes `Cluster 0`, inserting a new
   track into an already-committed header would shift every Cluster. When a
   later job matches all locked tracks and adds extra track(s),
@@ -110,7 +111,12 @@ Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
   while `LateTrackPolicy::IsolateCompanion` commits the compatible base
   tracks into `archive.mkv` and writes each late track into its own
   companion Matroska file (`companion-<kind>-<num>-<lang>.mkv`) tracked in
-  the journal with its broadcast start offset.
+  the journal with its broadcast start offset. If an optional companion
+  drops out for one or more jobs and later returns, the missing playable
+  interval is preserved in its companion timeline so it remains aligned
+  with `archive.mkv`. Aborted or abandoned uncommitted companion creation
+  intents are unlinked and reconciled automatically so they cannot block
+  recording completion or retention.
 - **Independent starts and decode order (`cluster.rs`):** Each job's first
   video block must be a keyframe (`SimpleBlock` flag `0x80` or `BlockGroup`
   without `ReferenceBlock`). Blocks are kept in FFmpeg's decode order

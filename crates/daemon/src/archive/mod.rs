@@ -390,6 +390,88 @@ fn lock_intent_file(
     Ok(file)
 }
 
+fn unlink_abandoned_intent(
+    journal: &mut Journal,
+    stream: &str,
+    file_name: &str,
+    skip_busy_or_foreign: bool,
+) -> Result<bool> {
+    use rustix::fs::{AtFlags, unlinkat};
+
+    if journal.archive_stream(stream)?.is_some()
+        || journal.archive_stream_by_file(file_name)?.is_some()
+    {
+        return Ok(false);
+    }
+    let path = journal.directory().join(file_name);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            journal.clear_archive_intent(stream)?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let locked = match lock_intent_file(journal, stream, file_name, &path) {
+        Ok(file) => file,
+        Err(_) if skip_busy_or_foreign => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let dir_fd = File::open(journal.directory())?;
+    let dir_meta = dir_fd.metadata()?;
+    let cur_dir = journal.directory().symlink_metadata()?;
+    if !cur_dir.is_dir() || (dir_meta.dev(), dir_meta.ino()) != (cur_dir.dev(), cur_dir.ino()) {
+        return Err("recording directory changed during intent cleanup".into());
+    }
+    let held = locked.metadata()?;
+    let current = path.symlink_metadata()?;
+    if !current.is_file()
+        || held.nlink() != 1
+        || (held.dev(), held.ino()) != (current.dev(), current.ino())
+    {
+        if skip_busy_or_foreign {
+            return Ok(false);
+        }
+        return Err(format!("archive intent file '{file_name}' changed before unlink").into());
+    }
+    unlinkat(&dir_fd, file_name, AtFlags::empty())?;
+    dir_fd.sync_all()?;
+    journal.clear_archive_intent(stream)?;
+    drop(locked);
+    Ok(true)
+}
+
+fn committed_stream_archive_ns(
+    journal: &Journal,
+    state: &ArchiveStreamState,
+    jobs: &[ArchiveJobRecord],
+) -> Result<i128> {
+    let own_sum_ns: i128 = jobs
+        .iter()
+        .map(|j| i128::from(j.source_end_us - j.source_start_us) * 1000)
+        .sum();
+    let own_end_ns = jobs.last().map_or(0, |j| {
+        i128::from(j.archive_end_ticks) * i128::from(state.timestamp_scale_ns)
+    });
+    if state.stream != MAIN_STREAM && !jobs.is_empty() {
+        let main_jobs = journal.archive_jobs(MAIN_STREAM)?;
+        if !main_jobs.is_empty() {
+            let main_span_ns: i128 = main_jobs
+                .iter()
+                .filter(|mj| {
+                    mj.source_start_us >= state.origin_broadcast_us
+                        && mj.source_end_us <= state.committed_end_us
+                })
+                .map(|mj| i128::from(mj.source_end_us - mj.source_start_us) * 1000)
+                .sum();
+            if main_span_ns >= own_sum_ns {
+                return Ok(main_span_ns.max(own_end_ns));
+            }
+        }
+    }
+    Ok(own_sum_ns.max(own_end_ns))
+}
+
 fn open_or_create_intent_file(
     journal: &mut Journal,
     stream: &str,
@@ -652,10 +734,7 @@ impl ArchiveWriter {
                         serde_json::from_str(&state.audio_state_json)?;
                     let jobs = journal.archive_jobs(stream)?;
                     let next_job_index = jobs.last().map_or(0, |j| j.job_index + 1);
-                    let committed_archive_ns: i128 = jobs
-                        .iter()
-                        .map(|j| i128::from(j.source_end_us - j.source_start_us) * 1000)
-                        .sum();
+                    let committed_archive_ns = committed_stream_archive_ns(journal, &state, &jobs)?;
                     (
                         file,
                         false,
@@ -740,6 +819,31 @@ impl ArchiveWriter {
     pub fn discard_pending_stage(&mut self) -> Result<()> {
         if self.pending_stage_token.take().is_some() {
             self.rollback_uncommitted();
+        }
+        Ok(())
+    }
+
+    /// Reconcile any uncommitted archive creation intents that are not currently
+    /// held open by an active writer, unlinking verified pre-checkpoint intent
+    /// files and clearing their `archive_intents` rows.
+    pub fn reconcile_archive_intents(journal: &mut Journal) -> Result<usize> {
+        let mut cleaned = 0usize;
+        for (stream, file_name) in journal.archive_intents()? {
+            if unlink_abandoned_intent(journal, &stream, &file_name, false)? {
+                cleaned += 1;
+            }
+        }
+        Ok(cleaned)
+    }
+
+    fn reconcile_companion_intents(&self, journal: &mut Journal) -> Result<()> {
+        if self.stream != MAIN_STREAM {
+            return Ok(());
+        }
+        for (stream, file_name) in journal.archive_intents()? {
+            if stream != MAIN_STREAM {
+                let _ = unlink_abandoned_intent(journal, &stream, &file_name, true)?;
+            }
         }
         Ok(())
     }
@@ -913,6 +1017,8 @@ impl ArchiveWriter {
                                     LateTrackPolicy::IsolateCompanion => {
                                         prepare_companions(
                                             journal,
+                                            &self.stream,
+                                            archive_origin_ns,
                                             &raw_ebml,
                                             incoming_ts_scale_ns,
                                             self.config.reserved_bytes,
@@ -1069,7 +1175,7 @@ impl ArchiveWriter {
                                         timestamp_scale_ns,
                                         self.config.audio_gap_tolerance_ns,
                                         at_cut,
-                                        job.allow_gap_before,
+                                        comp.gap_before,
                                     ) {
                                         Ok(AudioDecision::Keep(ts)) => {
                                             comp.audio_at_cut
@@ -1463,6 +1569,7 @@ impl ArchiveWriter {
             self.rollback_uncommitted();
             // Dropping `staged` runs StagedCompanion::drop on every armed companion.
             drop(staged);
+            let _ = self.reconcile_companion_intents(journal);
             return Err(err);
         }
 
@@ -1485,7 +1592,7 @@ impl ArchiveWriter {
         self.stats.header_bytes_written += staged.write_stats.header_bytes_written;
         self.stats.tail_bytes_written += staged.write_stats.tail_bytes_written;
 
-        let companion_commits = staged
+        let companion_commits: Vec<CompanionCommit> = staged
             .staged_companions
             .into_iter()
             .map(|c| CompanionCommit {
@@ -1498,6 +1605,7 @@ impl ArchiveWriter {
                 dropped_duplicate_audio_packets: c.dropped_duplicate_audio_packets,
             })
             .collect();
+        self.reconcile_companion_intents(journal)?;
 
         Ok(CommitOutcome {
             stream: self.stream.clone(),
@@ -1511,12 +1619,46 @@ impl ArchiveWriter {
         })
     }
 
-    /// Discard a staged job and truncate uncommitted tail bytes back to the last checkpoint.
-    pub fn abort_staged(&mut self, staged: StagedJob) -> Result<()> {
+    /// Discard a staged job, unlink any brand-new uncommitted companion files
+    /// created by the aborted stage, and truncate uncommitted tail bytes back
+    /// to the last checkpoint.
+    pub fn abort_staged(&mut self, mut staged: StagedJob) -> Result<()> {
+        use rustix::fs::{AtFlags, unlinkat};
+
         self.verify_staged_handle(&staged)?;
         self.pending_stage_token = None;
         self.rollback_uncommitted();
-        // Dropping `staged` truncates every armed companion while holding its lock.
+        if let Some(parent_dir) = self.path.parent()
+            && let Ok(dir_fd) = File::open(parent_dir)
+            && let Ok(dir_meta) = dir_fd.metadata()
+            && (dir_meta.dev(), dir_meta.ino()) == self.dir_identity
+        {
+            let mut unlinked_any = false;
+            for comp in &mut staged.staged_companions {
+                if comp.previous_len == 0 {
+                    let comp_path = parent_dir.join(&comp.stream_state.file_name);
+                    if let (Ok(held), Ok(cur)) =
+                        (comp.file.metadata(), comp_path.symlink_metadata())
+                        && cur.is_file()
+                        && held.nlink() == 1
+                        && (held.dev(), held.ino()) == (cur.dev(), cur.ino())
+                        && unlinkat(
+                            &dir_fd,
+                            comp.stream_state.file_name.as_str(),
+                            AtFlags::empty(),
+                        )
+                        .is_ok()
+                    {
+                        comp.armed = false;
+                        unlinked_any = true;
+                    }
+                }
+            }
+            if unlinked_any {
+                let _ = dir_fd.sync_all();
+            }
+        }
+        // Dropping `staged` truncates any remaining armed companions while holding locks.
         drop(staged);
         Ok(())
     }
@@ -1562,6 +1704,7 @@ impl ArchiveWriter {
             Ok(staged) => {
                 if !status.success() {
                     self.abort_staged(staged)?;
+                    self.reconcile_companion_intents(journal)?;
                     let detail = String::from_utf8_lossy(&stderr_bytes);
                     return Err(
                         format!("FFmpeg job exited with {status}: {}", detail.trim()).into(),
@@ -1591,6 +1734,7 @@ impl ArchiveWriter {
             .clone()
             .ok_or("cannot finalize an archive with no committed jobs")?;
         self.ensure_appendable(journal)?;
+        self.reconcile_companion_intents(journal)?;
         let cues = journal.archive_cues(&self.stream)?;
         let jobs = journal.archive_jobs(&self.stream)?;
 
@@ -1911,22 +2055,30 @@ fn validate_video_coverage(
             ))));
         }
 
-        // Check every consecutive presentation interval for interior missing frames.
+        // Check every consecutive presentation interval for interior missing frames,
+        // respecting explicit BlockDurations whenever present.
         let max_gap = def_ticks_ceil + 2;
         for pair in sorted.windows(2) {
             let gap = pair[1].0 - pair[0].0;
-            if gap > max_gap {
+            let max_pair_gap = match pair[0].1 {
+                Some(explicit_dur) => explicit_dur + 2,
+                None => max_gap,
+            };
+            if gap > max_pair_gap {
                 return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
-                    "video track {} missing interior frames (gap {gap} ticks > max {max_gap} ticks)",
+                    "video track {} missing interior frames (gap {gap} ticks > max {max_pair_gap} ticks)",
                     video_track.track_number
                 ))));
             }
         }
 
         let last = sorted.last().unwrap();
-        let last_dur = last.1.unwrap_or(def_ticks_round);
+        let (last_dur, end_slack) = match last.1 {
+            Some(explicit_dur) => (explicit_dur, 2),
+            None => (def_ticks_round, slack),
+        };
         let covered_ticks = (last.0 - archive_origin_ticks) + last_dur;
-        if (covered_ticks - expected_ticks).abs() > slack {
+        if covered_ticks + end_slack < expected_ticks || covered_ticks > expected_ticks + slack {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",
                 video_track.track_number
@@ -1942,11 +2094,13 @@ fn validate_video_coverage(
             video_track.track_number, sorted[0].0, archive_origin_ticks
         ))));
     }
-    let min_delta = sorted
+    let implicit_deltas: Vec<i64> = sorted
         .windows(2)
+        .filter(|p| p[0].1.is_none())
         .map(|p| p[1].0 - p[0].0)
-        .min()
-        .unwrap_or(0);
+        .collect();
+    let min_implicit_delta = implicit_deltas.iter().copied().min().unwrap_or(0);
+    let max_implicit_delta = implicit_deltas.iter().copied().max().unwrap_or(0);
     for pair in sorted.windows(2) {
         let gap = pair[1].0 - pair[0].0;
         if let Some(dur) = pair[0].1 {
@@ -1958,8 +2112,8 @@ fn validate_video_coverage(
             }
         } else {
             // Without BlockDuration, reject large unrepresented gaps between frames.
-            let allowed = (min_delta * 2).max(2);
-            if gap > allowed || (sorted.len() == 2 && gap > 100) {
+            let allowed = (min_implicit_delta * 2).max(2);
+            if gap > allowed || gap > 100 {
                 return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                     "variable-rate video track {} has unrepresented interior gap of {gap} ticks",
                     video_track.track_number
@@ -1969,19 +2123,34 @@ fn validate_video_coverage(
     }
 
     let last = sorted.last().unwrap();
-    let fallback_dur = if sorted.len() >= 2 && min_delta <= 100 {
-        min_delta
-    } else {
-        0
-    };
-    let last_dur = last.1.unwrap_or(fallback_dur);
-    let covered_ticks = (last.0 - archive_origin_ticks) + last_dur;
-    let slack = last_dur.max(2) + 2;
-    if covered_ticks + slack < expected_ticks || covered_ticks > expected_ticks + slack.max(100) {
-        return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
-            "variable-rate video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",
-            video_track.track_number
-        ))));
+    let last_offset = last.0 - archive_origin_ticks;
+    match last.1 {
+        Some(explicit_dur) => {
+            let covered_ticks = last_offset + explicit_dur;
+            let max_overrun = explicit_dur.clamp(2, 100) + 2;
+            if covered_ticks + 2 < expected_ticks || covered_ticks > expected_ticks + max_overrun {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "variable-rate video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",
+                    video_track.track_number
+                ))));
+            }
+        }
+        None => {
+            let (min_last_dur, max_last_dur) =
+                if !implicit_deltas.is_empty() && max_implicit_delta <= 100 {
+                    (min_implicit_delta, max_implicit_delta)
+                } else {
+                    (0, 0)
+                };
+            let min_covered = last_offset + min_last_dur;
+            let max_covered = last_offset + max_last_dur;
+            if max_covered + 2 < expected_ticks || min_covered > expected_ticks + max_last_dur + 2 {
+                return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
+                    "variable-rate video track {} covers {max_covered} ticks, expected {expected_ticks} ticks",
+                    video_track.track_number
+                ))));
+            }
+        }
     }
     Ok(())
 }
@@ -2191,6 +2360,7 @@ struct CompanionStaging {
     file: Option<LockedFile>,
     previous_len: u64,
     created_new: bool,
+    gap_before: bool,
     segment_data_offset: u64,
     reserved_bytes: u64,
     tracks_offset: u64,
@@ -2227,6 +2397,8 @@ impl Drop for CompanionStaging {
 #[allow(clippy::too_many_arguments)]
 fn prepare_companions(
     journal: &mut Journal,
+    base_stream: &str,
+    base_archive_origin_ns: i128,
     raw_ebml: &[u8],
     timestamp_scale_ns: u64,
     reserved_bytes: u64,
@@ -2235,6 +2407,7 @@ fn prepare_companions(
     routes: &mut HashMap<u64, CompanionTarget>,
     companions: &mut Vec<CompanionStaging>,
 ) -> Result<()> {
+    let base_jobs = journal.archive_jobs(base_stream)?;
     for track in extra_tracks {
         let stream = track.companion_key();
         let file_name = format!("{stream}.mkv");
@@ -2262,6 +2435,18 @@ fn prepare_companions(
                 if state.finalized {
                     return Err(Box::new(ArchiveError::AlreadyFinalized));
                 }
+                if state.timestamp_scale_ns != timestamp_scale_ns {
+                    return Err(Box::new(ArchiveError::IncompatibleTracks(format!(
+                        "companion stream {stream} TimestampScale mismatch ({} -> {timestamp_scale_ns})",
+                        state.timestamp_scale_ns
+                    ))));
+                }
+                if job.source_span_us.start < state.committed_end_us {
+                    return Err(Box::new(ArchiveError::NonContiguousJob(format!(
+                        "job start {} precedes companion '{stream}' committed end {}",
+                        job.source_span_us.start, state.committed_end_us
+                    ))));
+                }
                 let locked: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
                 if compare_tracks(&locked, &comp_layout) != TrackMatch::Exact {
                     return Err(Box::new(ArchiveError::IncompatibleTracks(format!(
@@ -2274,16 +2459,30 @@ fn prepare_companions(
                 let audio_at_cut = audio_state.keys().map(|&k| (k, true)).collect();
                 let jobs = journal.archive_jobs(&stream)?;
                 let next_job_index = jobs.last().map_or(0, |j| j.job_index + 1);
-                let archive_origin_ns: i128 = jobs
+                let base_before_comp_ns: i128 = base_jobs
+                    .iter()
+                    .filter(|bj| bj.source_end_us <= state.origin_broadcast_us)
+                    .map(|bj| i128::from(bj.source_end_us - bj.source_start_us) * 1000)
+                    .sum();
+                let own_sum_ns: i128 = jobs
                     .iter()
                     .map(|j| i128::from(j.source_end_us - j.source_start_us) * 1000)
                     .sum();
+                let own_end_ns = jobs.last().map_or(0, |j| {
+                    i128::from(j.archive_end_ticks) * i128::from(state.timestamp_scale_ns)
+                });
+                let archive_origin_ns = (base_archive_origin_ns - base_before_comp_ns)
+                    .max(own_sum_ns)
+                    .max(own_end_ns);
+                let gap_before =
+                    job.allow_gap_before || job.source_span_us.start > state.committed_end_us;
                 CompanionStaging {
                     stream,
                     file_name,
                     file: Some(file),
                     previous_len: state.committed_bytes,
                     created_new: false,
+                    gap_before,
                     segment_data_offset: state.segment_data_offset,
                     reserved_bytes: state.reserved_bytes,
                     tracks_offset: state.tracks_offset,
@@ -2328,6 +2527,7 @@ fn prepare_companions(
                     file: Some(file),
                     previous_len: 0,
                     created_new,
+                    gap_before: false,
                     segment_data_offset: init.segment_data_offset,
                     reserved_bytes,
                     tracks_offset: init.tracks_offset,
@@ -2732,6 +2932,7 @@ mod tests {
             file: Some(locked),
             previous_len,
             created_new: false,
+            gap_before: false,
             segment_data_offset: 12,
             reserved_bytes: 512,
             tracks_offset: 512,

@@ -78,6 +78,16 @@ pub struct TrackConfig {
     pub flag_default: Option<bool>,
     pub flag_enabled: Option<bool>,
     pub flag_forced: Option<bool>,
+    #[serde(default)]
+    pub flag_hearing_impaired: Option<bool>,
+    #[serde(default)]
+    pub flag_visual_impaired: Option<bool>,
+    #[serde(default)]
+    pub flag_text_descriptions: Option<bool>,
+    #[serde(default)]
+    pub flag_original: Option<bool>,
+    #[serde(default)]
+    pub flag_commentary: Option<bool>,
     pub video: Option<VideoConfig>,
     pub audio: Option<AudioConfig>,
     /// Raw TrackEntry body with ephemeral TrackUID and CRC-32 stripped,
@@ -142,7 +152,32 @@ impl TrackConfig {
                 other.language_bcp47
             ));
         }
+        if self.name != other.name {
+            return Err(format!(
+                "track {} name changed ({:?} -> {:?})",
+                self.track_number, self.name, other.name
+            ));
+        }
+        if self.effective_role_flags() != other.effective_role_flags() {
+            return Err(format!(
+                "track {} role or disposition flags changed",
+                self.track_number
+            ));
+        }
         Ok(())
+    }
+
+    fn effective_role_flags(&self) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
+        (
+            self.flag_default.unwrap_or(true),
+            self.flag_enabled.unwrap_or(true),
+            self.flag_forced.unwrap_or(false),
+            self.flag_hearing_impaired.unwrap_or(false),
+            self.flag_visual_impaired.unwrap_or(false),
+            self.flag_text_descriptions.unwrap_or(false),
+            self.flag_original.unwrap_or(false),
+            self.flag_commentary.unwrap_or(false),
+        )
     }
 
     /// Stable label suffix for routing a late track to a companion archive file.
@@ -330,6 +365,11 @@ pub fn parse_tracks(tracks_body: &[u8]) -> Result<TrackLayout> {
         let mut flag_default = None;
         let mut flag_enabled = None;
         let mut flag_forced = None;
+        let mut flag_hearing_impaired = None;
+        let mut flag_visual_impaired = None;
+        let mut flag_text_descriptions = None;
+        let mut flag_original = None;
+        let mut flag_commentary = None;
         let mut video = None;
         let mut audio = None;
         let mut raw_without_uid = Vec::with_capacity(body.len());
@@ -353,6 +393,11 @@ pub fn parse_tracks(tracks_body: &[u8]) -> Result<TrackLayout> {
                 id::FLAG_DEFAULT => flag_default = Some(read_uint(fbody)? != 0),
                 id::FLAG_ENABLED => flag_enabled = Some(read_uint(fbody)? != 0),
                 id::FLAG_FORCED => flag_forced = Some(read_uint(fbody)? != 0),
+                id::FLAG_HEARING_IMPAIRED => flag_hearing_impaired = Some(read_uint(fbody)? != 0),
+                id::FLAG_VISUAL_IMPAIRED => flag_visual_impaired = Some(read_uint(fbody)? != 0),
+                id::FLAG_TEXT_DESCRIPTIONS => flag_text_descriptions = Some(read_uint(fbody)? != 0),
+                id::FLAG_ORIGINAL => flag_original = Some(read_uint(fbody)? != 0),
+                id::FLAG_COMMENTARY => flag_commentary = Some(read_uint(fbody)? != 0),
                 id::VIDEO => video = Some(parse_video(fbody)?),
                 id::AUDIO => audio = Some(parse_audio(fbody)?),
                 _ => {}
@@ -393,6 +438,11 @@ pub fn parse_tracks(tracks_body: &[u8]) -> Result<TrackLayout> {
             flag_default,
             flag_enabled,
             flag_forced,
+            flag_hearing_impaired,
+            flag_visual_impaired,
+            flag_text_descriptions,
+            flag_original,
+            flag_commentary,
             video,
             audio,
             raw_entry_body: raw_without_uid,

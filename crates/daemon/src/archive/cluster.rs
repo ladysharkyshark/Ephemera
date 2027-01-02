@@ -448,9 +448,13 @@ impl AudioTrackContinuity {
         allow_gap: bool,
     ) -> Result<AudioDecision> {
         let scale = i64::try_from(timestamp_scale_ns)?;
+        let delay_i64 = i64::try_from(self.codec_delay_ns)?;
         let block_ns = archive_pts_ticks
             .checked_mul(scale)
             .ok_or("audio timestamp overflow")?;
+        let presented_start_ns = block_ns
+            .checked_sub(delay_i64)
+            .ok_or("audio presentation timestamp overflow")?;
         let frame_samples =
             estimate_audio_samples(track, block, timestamp_scale_ns).ok_or_else(|| {
                 format!(
@@ -462,7 +466,8 @@ impl AudioTrackContinuity {
         let digest: [u8; 32] = Sha256::digest(&block.payload).into();
 
         // A broadcast gap precedes the rebased job. Even when re-anchoring
-        // an existing track, the first kept packet must cover this job.
+        // an existing track, the first kept packet must cover this job in
+        // Matroska presentation time (stored block timestamp minus CodecDelay).
         if self.packets_committed == 0 || (at_cut && allow_gap) {
             let max_lead_slack_ns = frame_dur_ns
                 .checked_add(tolerance_ns.min(scale))
@@ -470,11 +475,11 @@ impl AudioTrackContinuity {
             let max_allowed_ns = job_origin_ns
                 .checked_add(max_lead_slack_ns)
                 .ok_or("audio start bound overflow")?;
-            if block_ns > max_allowed_ns {
+            if presented_start_ns > max_allowed_ns {
                 return Err(format!(
                     "audio track {} first packet starts too late ({} ms after job start {} ms)",
                     self.track_number,
-                    (block_ns - job_origin_ns) / 1_000_000,
+                    (presented_start_ns - job_origin_ns) / 1_000_000,
                     job_origin_ns / 1_000_000
                 )
                 .into());
@@ -484,7 +489,6 @@ impl AudioTrackContinuity {
         // First audio packet ever written on this track: bound both leading
         // CodecDelay pre-roll and any missing leading audio after job start.
         if self.packets_committed == 0 {
-            let delay_i64 = i64::try_from(self.codec_delay_ns)?;
             let min_allowed_ns = job_origin_ns - delay_i64 - scale;
             if block_ns < min_allowed_ns && !at_cut {
                 return Err(format!(
@@ -542,10 +546,29 @@ impl AudioTrackContinuity {
                     )
                     .into());
                 }
-                // Explicit broadcast gap: re-anchor cleanly at the new timestamp.
-                self.base_pts_ns = Some(block_ns);
+                let min_reanchor_ns = job_origin_ns
+                    .saturating_sub(delay_i64)
+                    .saturating_sub(frame_dur_ns)
+                    .saturating_sub(tolerance_ns.max(scale));
+                if presented_start_ns < min_reanchor_ns {
+                    return Err(format!(
+                        "audio track {} packet precedes rebased job start ({} ns < {} ns)",
+                        self.track_number, presented_start_ns, min_reanchor_ns
+                    )
+                    .into());
+                }
+                // Explicit broadcast or companion dropout gap: re-anchor cleanly.
+                let expected_delayed_start = job_origin_ns - delay_i64;
+                let base_ns = if self.codec_delay_ns > 0
+                    && (block_ns - expected_delayed_start).abs() <= scale
+                {
+                    expected_delayed_start
+                } else {
+                    block_ns
+                };
+                self.base_pts_ns = Some(base_ns);
                 self.samples_committed = frame_samples;
-                self.expected_next_ns = Some(block_ns + frame_dur_ns);
+                self.expected_next_ns = Some(base_ns + frame_dur_ns);
                 self.last_pts_ticks = Some(archive_pts_ticks);
                 self.packets_committed += 1;
                 self.last_packet_hash = Some(digest);

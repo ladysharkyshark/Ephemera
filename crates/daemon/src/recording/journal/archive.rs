@@ -258,6 +258,16 @@ impl Journal {
             .optional()?)
     }
 
+    pub fn archive_intents(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT stream, file_name FROM archive_intents ORDER BY stream")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Persist ownership intent BEFORE creating a brand-new MKV file on disk.
     /// Rejects conflicting stream/file ownership in the same immediate transaction.
     pub fn record_archive_intent(&mut self, stream: &str, file_name: &str) -> Result<()> {
