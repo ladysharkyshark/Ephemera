@@ -366,7 +366,11 @@ only the Python standard library and FFmpeg/FFprobe. Run from the repository
 root in the pinned Nix shell:
 
 ```sh
-# Offline regression tests (cache invalidation, SVT-AV1 tiers, concurrent failure cleanup)
+# Standalone hardware encoder probe (VAAPI/NVENC/QSV)
+nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/archival_benchmark.py --probe-hw
+
+# Offline regression tests (cache invalidation, SVT-AV1 tiers, parity, backlog, font pinning, cleanup)
 nix develop --quiet --no-update-lock-file .#kick --command \
   python3 experiments/archival_benchmark.py --self-test
 

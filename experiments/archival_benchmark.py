@@ -36,6 +36,15 @@ DEFAULT_SOURCE_MBPS = 8.0
 SVTAV1_LP_MIN = 1
 SVTAV1_LP_MAX = 6
 CACHE_HASH_WINDOW_BYTES = 65_536
+BENCHMARK_FONT_ENV = "EPHEMERA_BENCHMARK_FONT"
+
+
+class IncompleteEncodeError(RuntimeError):
+    """Raised when an encode finishes with mismatched video frames or audio packets."""
+
+    def __init__(self, message: str, record: dict[str, object]) -> None:
+        super().__init__(message)
+        self.record = record
 
 
 @dataclasses.dataclass(frozen=True)
@@ -405,19 +414,26 @@ def probe_media(ffprobe: str, path: Path) -> dict[str, object]:
     }
 
 
-def find_system_font() -> str | None:
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    ]
-    for c in candidates:
-        if Path(c).exists():
-            return c
-    for pattern in ("*dejavu*/share/fonts/truetype/*.ttf", "*liberation*/share/fonts/truetype/*.ttf"):
-        for hit in sorted(Path("/nix/store").glob(pattern)):
-            return str(hit)
-    return None
+def resolve_benchmark_font(explicit_font: str | None = None) -> Path:
+    """Resolve the pinned font path for the deterministic synthetic text fixture."""
+    raw = (
+        explicit_font
+        if explicit_font is not None
+        else os.environ.get(BENCHMARK_FONT_ENV)
+    )
+    if not raw or not raw.strip():
+        raise RuntimeError(
+            f"Synthetic text fixture requires a pinned font via {BENCHMARK_FONT_ENV} "
+            "(provided by `nix develop .#kick`) or --font /path/to/font.ttf"
+        )
+    font = Path(raw.strip())
+    if not font.is_file():
+        raise RuntimeError(f"Pinned benchmark font does not exist: {font}")
+    return font
+
+
+def _escape_drawtext_value(text: str) -> str:
+    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
 def validate_clip_label(label: str) -> str:
@@ -566,10 +582,13 @@ def generate_synthetic_corpus(
     width: int,
     height: int,
     fps: int,
+    font_path: str | None = None,
 ) -> dict[str, Path]:
     """Generate three deterministic H.264 + AAC source clips mimicking Kick streams."""
+    font = resolve_benchmark_font(font_path)
+    escaped_font = _escape_drawtext_value(str(font))
+    font_fingerprint = _file_fingerprint(font)
     out_dir.mkdir(parents=True, exist_ok=True)
-    font = find_system_font()
     gop = fps * 2
     clips: dict[str, Path] = {}
 
@@ -589,30 +608,22 @@ def generate_synthetic_corpus(
         f"[base][mb]overlay=x='(W-w)/2+((W-w)/3)*sin(t*2.9)':y='(H-h)/2+((H-h)/3)*cos(t*2.3)',"
         f"hue=h='t*45',format=yuv420p"
     )
-    # 3. Small text: dark desktop UI with dense high-contrast text (or crisp grid)
+    # 3. Small text: dark desktop UI with dense high-contrast text rendered with pinned font
     small_text = out_dir / f"synthetic_small_text_{width}x{height}p{fps}_{duration}s.mkv"
-    if font:
-        lines = [
-            f"drawtext=fontfile='{font}':fontsize={max(12, height // 64)}:fontcolor=#d8dee9:"
-            f"x=24:y={24 + i * max(16, height // 40)}:"
-            f"text='[row-{i:02d} f=%{{n}}] user_{i:02d} -> archival text sharpness 0123456789 ABCDEF abcdef'"
-            for i in range(18)
-        ]
-        bar_h = max(16, height // 40)
-        text_vf = (
-            f"color=c=#11141a:s={width}x{height}:r={fps}:d={duration}[tbg];"
-            f"color=c=#2e3440:s={width - 32}x{bar_h}:r={fps}:d={duration}[bar];"
-            f"[tbg][bar]overlay=x=16:y='mod(t*48,H-{bar_h + 16})',"
-            + ",".join(lines)
-            + ",format=yuv420p"
-        )
-    else:
-        text_vf = (
-            f"color=c=#11141a:s={width}x{height}:r={fps}:d={duration},"
-            f"drawgrid=w=16:h=16:t=1:c=#d8dee9@0.8[gbg];"
-            f"color=c=#88c0d0:s=200x80:r={fps}:d={duration}[box];"
-            f"[gbg][box]overlay=x='mod(t*120,W-200)':y=40,format=yuv420p"
-        )
+    lines = [
+        f"drawtext=fontfile='{escaped_font}':fontsize={max(12, height // 64)}:fontcolor=#d8dee9:"
+        f"x=24:y={24 + i * max(16, height // 40)}:"
+        f"text='[row-{i:02d} f=%{{n}}] user_{i:02d} -> archival text sharpness 0123456789 ABCDEF abcdef'"
+        for i in range(18)
+    ]
+    bar_h = max(16, height // 40)
+    text_vf = (
+        f"color=c=#11141a:s={width}x{height}:r={fps}:d={duration}[tbg];"
+        f"color=c=#2e3440:s={width - 32}x{bar_h}:r={fps}:d={duration}[bar];"
+        f"[tbg][bar]overlay=x=16:y='mod(t*48,H-{bar_h + 16})',"
+        + ",".join(lines)
+        + ",format=yuv420p"
+    )
 
     specs = [
         ("talking", talking, talk_vf, "6000k"),
@@ -629,7 +640,7 @@ def generate_synthetic_corpus(
             "fps": fps,
             "gop": gop,
             "bitrate": br,
-            "font": font,
+            "font": font_fingerprint if name == "small_text" else None,
             "vf": vf,
         }
         if not _cache_matches(path, cache_key):
@@ -952,8 +963,30 @@ def evaluate_quality(
         m_vmaf = re.search(r"VMAF score:\s*([0-9.]+)", vproc.stderr)
         if m_vmaf:
             metrics["vmaf"] = round(float(m_vmaf.group(1)), 3)
+        if metrics["vmaf"] is None:
+            raise RuntimeError("Failed to parse VMAF score from FFmpeg output")
+
+    if metrics["ssim_all"] is None or metrics["psnr_avg"] is None:
+        raise RuntimeError("Failed to parse SSIM/PSNR quality metrics from FFmpeg output")
 
     return metrics
+
+
+def _check_encode_parity(
+    out_info: dict[str, object],
+    src_info: dict[str, object],
+) -> tuple[bool, bool, str]:
+    exp_v = int(src_info["video_frames"])
+    act_v = int(out_info["video_frames"])
+    exp_a = int(src_info["audio_packets"])
+    act_a = int(out_info["audio_packets"])
+    video_ok = exp_v > 0 and act_v == exp_v
+    audio_ok = act_a == exp_a
+    detail = (
+        f"incomplete encode: video frames {act_v}/{exp_v}, "
+        f"audio packets {act_a}/{exp_a}"
+    )
+    return video_ok, audio_ok, detail
 
 
 def benchmark_single(
@@ -980,16 +1013,44 @@ def benchmark_single(
     )
     elapsed_s, peak_rss_mib, encode_stderr = run_with_rusage(cmd)
     out_info = probe_media(ffprobe, out_path)
-    quality = evaluate_quality(
-        ffmpeg,
-        out_path,
-        src_path,
-        has_xpsnr=has_xpsnr,
-        run_vmaf=run_vmaf,
-        vmaf_subsample=vmaf_subsample,
+    video_frames_match, audio_packets_match, parity_detail = _check_encode_parity(
+        out_info, src_info
     )
+    if not (video_frames_match and audio_packets_match):
+        out_path.unlink(missing_ok=True)
+        raise IncompleteEncodeError(
+            f"{clip_name} ({profile.name}): {parity_detail}",
+            record={
+                "kind": "single",
+                "valid": False,
+                "clip": clip_name,
+                "profile": profile.name,
+                "codec": profile.codec,
+                "video_frames": int(out_info["video_frames"]),
+                "expected_video_frames": int(src_info["video_frames"]),
+                "audio_packets": int(out_info["audio_packets"]),
+                "expected_audio_packets": int(src_info["audio_packets"]),
+                "video_frames_match": video_frames_match,
+                "audio_packets_match": audio_packets_match,
+                "error": parity_detail,
+            },
+        )
+
+    try:
+        quality = evaluate_quality(
+            ffmpeg,
+            out_path,
+            src_path,
+            has_xpsnr=has_xpsnr,
+            run_vmaf=run_vmaf,
+            vmaf_subsample=vmaf_subsample,
+        )
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
+
     duration_s = float(src_info["duration_s"])
-    frames = int(out_info["video_frames"] or src_info["video_frames"])
+    frames = int(out_info["video_frames"])
     encode_fps = frames / elapsed_s if elapsed_s > 0 else 0.0
     realtime_x = duration_s / elapsed_s if elapsed_s > 0 else 0.0
     src_size = int(src_info["size_bytes"])
@@ -1003,14 +1064,11 @@ def benchmark_single(
     ) if profile.codec == "libsvtav1" else None
     parallelism = format_parallelism_label(profile.codec, threads, observed_lp)
 
-    # Frame-count and audio copy sanity checks
-    video_frames_match = out_info["video_frames"] == src_info["video_frames"]
-    audio_packets_match = out_info["audio_packets"] == src_info["audio_packets"]
-
     if not keep_outputs:
         out_path.unlink(missing_ok=True)
 
     return {
+        "valid": True,
         "clip": clip_name,
         "profile": profile.name,
         "codec": profile.codec,
@@ -1031,8 +1089,9 @@ def benchmark_single(
         "gb_per_hour": out_info["gb_per_hour"],
         "size_pct_of_source": round(size_ratio * 100.0, 1),
         "video_frames": frames,
-        "video_frames_match": video_frames_match,
-        "audio_packets_match": audio_packets_match,
+        "audio_packets": int(out_info["audio_packets"]),
+        "video_frames_match": True,
+        "audio_packets_match": True,
         **quality,
     }
 
@@ -1157,8 +1216,9 @@ def benchmark_concurrent(
     out_dir: Path,
     keep_outputs: bool = False,
 ) -> dict[str, object]:
-    """Run `workers` simultaneous encode jobs and measure aggregate throughput & RSS."""
-    del ffprobe  # reserved for callers passing consistent tool handles
+    """Run `workers` simultaneous encode jobs, verify parity, and measure throughput & RSS."""
+    if workers <= 0:
+        raise ValueError(f"workers must be >= 1, got {workers}")
     selected = [clip_items[i % len(clip_items)] for i in range(workers)]
     out_paths = [
         artifact_path(
@@ -1180,30 +1240,70 @@ def benchmark_concurrent(
         for i, (_, src_path, info) in enumerate(selected)
     ]
 
+    # Retain outputs until every worker's frame and audio packet parity is verified.
     batch_wall_s, peak_live_rss_kib, worker_runs = _run_concurrent_commands(
-        cmds, out_paths, keep_outputs=keep_outputs
+        cmds, out_paths, keep_outputs=True
     )
-    per_worker: list[dict[str, object]] = []
-    observed_lps: list[int] = []
-    for i, (worker_elapsed, peak_rss_mib, stderr) in enumerate(worker_runs):
-        clip_name, _, src_info = selected[i]
-        dur = float(src_info["duration_s"])
-        if profile.codec == "libsvtav1":
-            obs = parse_svtav1_lp(stderr)
-            if obs is not None:
-                observed_lps.append(obs)
-        per_worker.append(
-            {
-                "worker": i,
-                "clip": clip_name,
-                "duration_s": dur,
-                "finish_s": round(worker_elapsed, 2),
-                "realtime_x": (
-                    round(dur / worker_elapsed, 3) if worker_elapsed > 0 else 0.0
-                ),
-                "peak_rss_mib": round(peak_rss_mib, 1),
-            }
-        )
+    parity_verified = False
+    try:
+        per_worker: list[dict[str, object]] = []
+        observed_lps: list[int] = []
+        parity_errors: list[str] = []
+        for i, (worker_elapsed, peak_rss_mib, stderr) in enumerate(worker_runs):
+            clip_name, _, src_info = selected[i]
+            dur = float(src_info["duration_s"])
+            out_info = probe_media(ffprobe, out_paths[i])
+            v_ok, a_ok, parity_detail = _check_encode_parity(out_info, src_info)
+            if not (v_ok and a_ok):
+                parity_errors.append(f"worker {i} ({clip_name}): {parity_detail}")
+            if profile.codec == "libsvtav1":
+                obs = parse_svtav1_lp(stderr)
+                if obs is not None:
+                    observed_lps.append(obs)
+            per_worker.append(
+                {
+                    "worker": i,
+                    "clip": clip_name,
+                    "duration_s": dur,
+                    "finish_s": round(worker_elapsed, 2),
+                    "realtime_x": (
+                        round(dur / worker_elapsed, 3) if worker_elapsed > 0 else 0.0
+                    ),
+                    "peak_rss_mib": round(peak_rss_mib, 1),
+                    "video_frames": int(out_info["video_frames"]),
+                    "expected_video_frames": int(src_info["video_frames"]),
+                    "audio_packets": int(out_info["audio_packets"]),
+                    "expected_audio_packets": int(src_info["audio_packets"]),
+                    "video_frames_match": v_ok,
+                    "audio_packets_match": a_ok,
+                }
+            )
+        if parity_errors:
+            joined = "; ".join(parity_errors)
+            raise IncompleteEncodeError(
+                f"{profile.name} (workers={workers}): {joined}",
+                record={
+                    "kind": "concurrent",
+                    "valid": False,
+                    "profile": profile.name,
+                    "codec": profile.codec,
+                    "workers": workers,
+                    "clips": [c[0] for c in selected],
+                    "per_worker": per_worker,
+                    "video_frames_match": all(
+                        bool(w["video_frames_match"]) for w in per_worker
+                    ),
+                    "audio_packets_match": all(
+                        bool(w["audio_packets_match"]) for w in per_worker
+                    ),
+                    "error": joined,
+                },
+            )
+        parity_verified = True
+    finally:
+        if not (parity_verified and keep_outputs):
+            for p in out_paths:
+                p.unlink(missing_ok=True)
 
     observed_lp = observed_lps[0] if observed_lps else None
     effective_lp = (
@@ -1218,6 +1318,7 @@ def benchmark_concurrent(
     sum_peak_rss_mib = sum(float(w["peak_rss_mib"]) for w in per_worker)
 
     return {
+        "valid": True,
         "profile": profile.name,
         "codec": profile.codec,
         "workers": workers,
@@ -1231,6 +1332,8 @@ def benchmark_concurrent(
         "per_stream_realtime_x": round(agg_realtime_x / workers, 3),
         "sum_worker_peak_rss_mib": round(sum_peak_rss_mib, 1),
         "sampled_concurrent_rss_mib": round(peak_live_rss_kib / 1024.0, 1),
+        "video_frames_match": True,
+        "audio_packets_match": True,
         "per_worker": per_worker,
     }
 
@@ -1242,20 +1345,34 @@ def daily_backlog_projection(
     source_mbps: float = DEFAULT_SOURCE_MBPS,
 ) -> dict[str, object]:
     """Compute daily backlog and transient source disk peak for N concurrent channels."""
+    if concurrent_channels <= 0:
+        raise ValueError(
+            f"concurrent_channels must be >= 1, got {concurrent_channels}"
+        )
+    if not (0.0 <= hours_per_channel_per_day <= 24.0):
+        raise ValueError(
+            f"hours_per_channel_per_day must be in 0..24, got {hours_per_channel_per_day}"
+        )
+    if aggregate_realtime_x < 0.0:
+        raise ValueError(
+            f"aggregate_realtime_x must be >= 0, got {aggregate_realtime_x}"
+        )
+
     incoming_stream_hours = concurrent_channels * hours_per_channel_per_day
     daily_capacity_stream_hours = 24.0 * aggregate_realtime_x
-    sustainable_daily = incoming_stream_hours <= daily_capacity_stream_hours
+    offline_hours = max(0.0, 24.0 - hours_per_channel_per_day)
+    sustainable_daily = incoming_stream_hours <= daily_capacity_stream_hours + 1e-9
     realtime_capable = aggregate_realtime_x >= concurrent_channels
 
     if realtime_capable:
-        peak_backlog_stream_hours = 0.0
-        drain_hours = 0.0
+        first_day_peak_backlog_stream_hours = 0.0
+        first_day_drain_hours = 0.0
     else:
-        peak_backlog_stream_hours = hours_per_channel_per_day * (
+        first_day_peak_backlog_stream_hours = hours_per_channel_per_day * (
             concurrent_channels - aggregate_realtime_x
         )
-        drain_hours = (
-            peak_backlog_stream_hours / aggregate_realtime_x
+        first_day_drain_hours = (
+            first_day_peak_backlog_stream_hours / aggregate_realtime_x
             if aggregate_realtime_x > 0
             else math.inf
         )
@@ -1263,22 +1380,51 @@ def daily_backlog_projection(
     gb_per_source_hour = source_mbps * 1_000_000 / 8.0 * 3600.0 / BYTES_PER_DECIMAL_GB
     # Even when keeping up in real time, ~2 active 2-minute job windows per channel sit on disk
     min_window_gb = concurrent_channels * (4.0 / 60.0) * gb_per_source_hour
-    peak_source_buffer_gb = max(
-        min_window_gb, peak_backlog_stream_hours * gb_per_source_hour
+    first_day_peak_source_buffer_gb = max(
+        min_window_gb, first_day_peak_backlog_stream_hours * gb_per_source_hour
     )
+
+    daily_growth_stream_hours = (
+        0.0
+        if sustainable_daily
+        else max(0.0, incoming_stream_hours - daily_capacity_stream_hours)
+    )
+    daily_growth_gb = daily_growth_stream_hours * gb_per_source_hour
+    unbounded_backlog = not sustainable_daily
 
     return {
         "concurrent_channels": concurrent_channels,
         "hours_per_channel": hours_per_channel_per_day,
+        "offline_hours_per_day": round(offline_hours, 2),
         "incoming_stream_hours": round(incoming_stream_hours, 2),
         "daily_capacity_stream_hours": round(daily_capacity_stream_hours, 2),
         "realtime_capable": realtime_capable,
         "sustainable_daily": sustainable_daily,
-        "peak_backlog_stream_hours": round(peak_backlog_stream_hours, 2),
-        "drain_hours_after_offline": (
-            round(drain_hours, 2) if math.isfinite(drain_hours) else None
+        "unbounded_backlog": unbounded_backlog,
+        "daily_backlog_growth_stream_hours": round(daily_growth_stream_hours, 2),
+        "daily_backlog_growth_gb": round(daily_growth_gb, 2),
+        "first_day_peak_backlog_stream_hours": round(
+            first_day_peak_backlog_stream_hours, 2
         ),
-        "peak_source_buffer_gb": round(peak_source_buffer_gb, 2),
+        "first_day_drain_hours_if_no_next_day": (
+            round(first_day_drain_hours, 2)
+            if math.isfinite(first_day_drain_hours)
+            else None
+        ),
+        "first_day_peak_source_buffer_gb": round(first_day_peak_source_buffer_gb, 2),
+        "peak_backlog_stream_hours": (
+            round(first_day_peak_backlog_stream_hours, 2)
+            if sustainable_daily
+            else None
+        ),
+        "drain_hours_after_offline": (
+            round(first_day_drain_hours, 2)
+            if sustainable_daily and math.isfinite(first_day_drain_hours)
+            else None
+        ),
+        "peak_source_buffer_gb": (
+            round(first_day_peak_source_buffer_gb, 2) if sustainable_daily else None
+        ),
     }
 
 
@@ -1291,6 +1437,18 @@ def format_markdown_summary(report: dict[str, object]) -> str:
     )
     lines.append(f"- FFmpeg: `{report['ffmpeg']['version_line']}`")
     lines.append("")
+
+    if report.get("hw_probe"):
+        lines.append("## Hardware encoder probe")
+        lines.append("")
+        lines.append("| Encoder | Available | Device | Detail |")
+        lines.append("| --- | --- | --- | --- |")
+        for probe in report["hw_probe"]:
+            avail = "yes" if probe.get("available") else "no"
+            dev = f"`{probe['device']}`" if probe.get("device") else "—"
+            detail = str(probe.get("detail") or "").replace("|", "\\|")
+            lines.append(f"| `{probe['encoder']}` | {avail} | {dev} | {detail} |")
+        lines.append("")
 
     if report.get("clips"):
         lines.append("## Source clips")
@@ -1305,7 +1463,35 @@ def format_markdown_summary(report: dict[str, object]) -> str:
             )
         lines.append("")
 
-    if report.get("single_runs"):
+    valid_single = [
+        r
+        for r in report.get("single_runs", [])
+        if r.get("valid", True)
+        and r.get("video_frames_match", True)
+        and r.get("audio_packets_match", True)
+    ]
+    invalid_from_lists = [
+        r
+        for r in report.get("single_runs", [])
+        if r not in valid_single
+    ] + [
+        c
+        for c in report.get("concurrent_runs", [])
+        if not (
+            c.get("valid", True)
+            and c.get("video_frames_match", True)
+            and c.get("audio_packets_match", True)
+        )
+    ]
+    valid_concurrent = [
+        c
+        for c in report.get("concurrent_runs", [])
+        if c.get("valid", True)
+        and c.get("video_frames_match", True)
+        and c.get("audio_packets_match", True)
+    ]
+
+    if valid_single:
         lines.append("## Single-job results")
         lines.append("")
         lines.append(
@@ -1314,7 +1500,7 @@ def format_markdown_summary(report: dict[str, object]) -> str:
         lines.append(
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
-        for r in report["single_runs"]:
+        for r in valid_single:
             vmaf = f"{r['vmaf']:.2f}" if r.get("vmaf") is not None else "n/a"
             xpsnr = f"{r['xpsnr_y']:.2f}" if r.get("xpsnr_y") is not None else "n/a"
             ssim = f"{r['ssim_all']:.4f}" if r.get("ssim_all") is not None else "n/a"
@@ -1327,7 +1513,7 @@ def format_markdown_summary(report: dict[str, object]) -> str:
             )
         lines.append("")
 
-    if report.get("concurrent_runs"):
+    if valid_concurrent:
         lines.append("## Concurrent runs")
         lines.append("")
         lines.append(
@@ -1336,13 +1522,66 @@ def format_markdown_summary(report: dict[str, object]) -> str:
         lines.append(
             "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |"
         )
-        for c in report["concurrent_runs"]:
+        for c in valid_concurrent:
             par = str(c.get("parallelism") or c["threads_per_worker"] or "auto")
             lines.append(
                 f"| {c['profile']} | {c['workers']} | {par} | {c['batch_wall_s']:.1f} s | "
                 f"{c['aggregate_realtime_x']:.2f}x | {c['per_stream_realtime_x']:.2f}x | "
                 f"{c['sum_worker_peak_rss_mib']:.0f} MiB | {c['sampled_concurrent_rss_mib']:.0f} MiB |"
             )
+        lines.append("")
+
+    if report.get("backlog_projections"):
+        lines.append("## Daily backlog projections")
+        lines.append("")
+        lines.append(
+            "| Profile | Schedule | Incoming / day | Sustainable? | Steady-state peak backlog | Drain after offline | Steady-state peak source disk | First-day peak / growth |"
+        )
+        lines.append("| --- | --- | ---: | --- | --- | --- | --- | --- |")
+        for proj in report["backlog_projections"]:
+            sched = f"{proj['concurrent_channels']} ch × {proj['hours_per_channel']:g} h/day"
+            if proj["sustainable_daily"]:
+                sust_str = "yes"
+                peak_bl = f"{proj['peak_backlog_stream_hours']:.2f} h"
+                drain_str = (
+                    f"{proj['drain_hours_after_offline']:.2f} h"
+                    if proj["drain_hours_after_offline"] is not None
+                    else "—"
+                )
+                peak_gb = f"{proj['peak_source_buffer_gb']:.2f} GB"
+                day1_str = f"{proj['first_day_peak_source_buffer_gb']:.2f} GB (+0.00 GB/d)"
+            else:
+                growth_h = proj.get("daily_backlog_growth_stream_hours", 0.0)
+                growth_gb = proj.get("daily_backlog_growth_gb", 0.0)
+                sust_str = f"**no** (+{growth_h:.2f} h/d)"
+                peak_bl = "unbounded"
+                drain_str = "never drains"
+                peak_gb = "unbounded"
+                day1_str = (
+                    f"{proj['first_day_peak_backlog_stream_hours']:.2f} h / "
+                    f"{proj['first_day_peak_source_buffer_gb']:.2f} GB day 1 "
+                    f"(+{growth_gb:.2f} GB/d)"
+                )
+            lines.append(
+                f"| {proj.get('profile', '—')} | {sched} | {proj['incoming_stream_hours']:.2f} h | "
+                f"{sust_str} | {peak_bl} | {drain_str} | {peak_gb} | {day1_str} |"
+            )
+        lines.append("")
+
+    failed_all = list(report.get("failed_runs", [])) + invalid_from_lists
+    if failed_all:
+        lines.append("## Failed / incomplete encodes")
+        lines.append("")
+        lines.append("| Mode | Target | Profile | Detail |")
+        lines.append("| --- | --- | --- | --- |")
+        for f in failed_all:
+            mode = str(f.get("kind") or ("concurrent" if "workers" in f else "single"))
+            target = str(
+                f.get("clip")
+                or f"{f.get('workers', '?')} workers ({', '.join(f.get('clips', []))})"
+            )
+            detail = str(f.get("error") or "incomplete encode").replace("|", "\\|")
+            lines.append(f"| {mode} | {target} | {f.get('profile', '—')} | INVALID: {detail} |")
         lines.append("")
 
     return "\n".join(lines)
@@ -1367,6 +1606,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--width", type=int, default=1920, help="Synthetic clip width")
     p.add_argument("--height", type=int, default=1080, help="Synthetic clip height")
     p.add_argument("--fps", type=int, default=60, help="Synthetic clip FPS")
+    p.add_argument(
+        "--font",
+        default=None,
+        help=(
+            f"Pinned TTF font path for synthetic small_text fixture "
+            f"(default: ${BENCHMARK_FONT_ENV} from `nix develop .#kick`)"
+        ),
+    )
     p.add_argument(
         "--smoke",
         action="store_true",
@@ -1461,7 +1708,11 @@ def _assert_pid_reaped(pid: int) -> None:
         raise AssertionError(f"PID {pid} still exists in /proc")
 
 
-def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
+def run_self_tests(
+    ffmpeg: str,
+    ffprobe: str,
+    font_path: str | None = None,
+) -> None:
     """Offline regression suite covering work-dir caching, SVT-AV1 tiers, and failure cleanup."""
     # 1. SVT-AV1 parallelism tier selection vs x265 pools
     assert resolve_worker_parallelism("libsvtav1", 12, 2, 0) == 3
@@ -1552,16 +1803,34 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
 
         syn_dir = root / "synthetic"
         clips_1 = generate_synthetic_corpus(
-            ffmpeg, syn_dir, duration=1, width=160, height=90, fps=15
+            ffmpeg,
+            syn_dir,
+            duration=1,
+            width=160,
+            height=90,
+            fps=15,
+            font_path=font_path,
         )
         t_mtime = clips_1["talking"].stat().st_mtime_ns
         clips_1_repeat = generate_synthetic_corpus(
-            ffmpeg, syn_dir, duration=1, width=160, height=90, fps=15
+            ffmpeg,
+            syn_dir,
+            duration=1,
+            width=160,
+            height=90,
+            fps=15,
+            font_path=font_path,
         )
         assert clips_1_repeat["talking"].stat().st_mtime_ns == t_mtime
         # Changing duration (or width) with same height/fps must produce fresh media
         clips_2 = generate_synthetic_corpus(
-            ffmpeg, syn_dir, duration=2, width=160, height=90, fps=15
+            ffmpeg,
+            syn_dir,
+            duration=2,
+            width=160,
+            height=90,
+            fps=15,
+            font_path=font_path,
         )
         syn_dur = float(probe_media(ffprobe, clips_2["talking"])["duration_s"])
         assert 1.8 <= syn_dur <= 2.3, syn_dur
@@ -1761,6 +2030,268 @@ def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
                 assert outputs[0].stat().st_size > 0
         print("self-test concurrent-output-retention: PASS")
 
+        # 6. Daily backlog projection distinguishes first-day backlog from unbounded growth
+        unsust = daily_backlog_projection(
+            1.27, concurrent_channels=3, hours_per_channel_per_day=12.0
+        )
+        assert unsust["sustainable_daily"] is False
+        assert unsust.get("unbounded_backlog") is True, unsust
+        assert unsust.get("daily_backlog_growth_stream_hours") == 5.52, unsust
+        assert unsust.get("daily_backlog_growth_gb") == 19.87, unsust
+        assert unsust.get("first_day_peak_backlog_stream_hours") == 20.76, unsust
+        assert unsust.get("first_day_peak_source_buffer_gb") == 74.74, unsust
+        assert unsust.get("first_day_drain_hours_if_no_next_day") == 16.35, unsust
+        assert unsust["peak_backlog_stream_hours"] is None, unsust
+        assert unsust["drain_hours_after_offline"] is None, unsust
+        assert unsust["peak_source_buffer_gb"] is None, unsust
+
+        sust = daily_backlog_projection(
+            1.27, concurrent_channels=3, hours_per_channel_per_day=8.0
+        )
+        assert sust["sustainable_daily"] is True
+        assert sust.get("unbounded_backlog") is False, sust
+        assert sust.get("daily_backlog_growth_stream_hours") == 0.0, sust
+        assert sust["peak_backlog_stream_hours"] == 13.84, sust
+        assert sust["drain_hours_after_offline"] == 10.9, sust
+        assert sust["peak_source_buffer_gb"] == 49.82, sust
+        print("self-test daily-backlog-sustainability: PASS")
+
+        # 7. Standalone --probe-hw returns 0 and includes hw_probe in JSON and Markdown
+        probe_json = root / "probe_only.json"
+        probe_md = root / "probe_only.md"
+        probe_rc = main(
+            [
+                "--ffmpeg",
+                ffmpeg,
+                "--ffprobe",
+                ffprobe,
+                "--probe-hw",
+                "--json-out",
+                str(probe_json),
+                "--md-out",
+                str(probe_md),
+            ]
+        )
+        assert probe_rc == 0, f"Expected --probe-hw standalone exit 0, got {probe_rc}"
+        probe_data = json.loads(probe_json.read_text())
+        assert len(probe_data["hw_probe"]) >= 5, probe_data
+        probe_md_text = probe_md.read_text()
+        assert "## Hardware encoder probe" in probe_md_text, probe_md_text
+        assert "hevc_vaapi" in probe_md_text and "av1_vaapi" in probe_md_text
+        for bad_cli in (
+            ["--input", f"ok={mp4_ref}", "--concurrency", "0"],
+            ["--input", f"ok={mp4_ref}", "--concurrency", "1", "--concurrency-profiles", "no-such-prof"],
+            ["--input", f"ok={mp4_ref}", "--concurrency-only"],
+        ):
+            try:
+                main(["--ffmpeg", ffmpeg, "--ffprobe", ffprobe, *bad_cli])
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"Expected SystemExit for invalid CLI {bad_cli}")
+        print("self-test standalone-hw-probe: PASS")
+
+        # 8. Pinned synthetic text font (no silent host/store scanning or grid fallback)
+        resolved_font = resolve_benchmark_font(font_path)
+        assert resolved_font.is_file(), f"Pinned font missing: {resolved_font}"
+        saved_font_env = os.environ.pop(BENCHMARK_FONT_ENV, None)
+        try:
+            for bad_font in (None, str(root / "missing-font.ttf")):
+                try:
+                    generate_synthetic_corpus(
+                        ffmpeg,
+                        root / "no_font_syn",
+                        duration=1,
+                        width=160,
+                        height=90,
+                        fps=15,
+                        font_path=bad_font,
+                    )
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError(
+                        f"Expected generate_synthetic_corpus(font_path={bad_font!r}) to raise RuntimeError"
+                    )
+        finally:
+            if saved_font_env is not None:
+                os.environ[BENCHMARK_FONT_ENV] = saved_font_env
+        pinned_syn = generate_synthetic_corpus(
+            ffmpeg,
+            root / "pinned_font_syn",
+            duration=1,
+            width=160,
+            height=90,
+            fps=15,
+            font_path=str(resolved_font),
+        )
+        assert pinned_syn["small_text"].is_file()
+        print("self-test pinned-synthetic-font: PASS")
+
+        # 9. Incomplete encodes (e.g. 49/50 frames from damaged H.264 packet) fail single,
+        #    concurrent, --score-pair, and CLI runs without polluting measurements or projections
+        clean_50 = root / "clean_50.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=25:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=48000:d=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-bf",
+                "0",
+                "-g",
+                "50",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(clean_50),
+            ],
+            check=True,
+        )
+        v_pkts = json.loads(
+            subprocess.check_output(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=pos,size",
+                    "-of",
+                    "json",
+                    str(clean_50),
+                ],
+                text=True,
+            )
+        )["packets"]
+        assert len(v_pkts) == 50, len(v_pkts)
+        damaged_bytes = bytearray(clean_50.read_bytes())
+        p10_pos, p10_sz = int(v_pkts[10]["pos"]), int(v_pkts[10]["size"])
+        for idx in range(p10_pos, p10_pos + p10_sz):
+            damaged_bytes[idx] = 0xFF
+        damaged_50 = root / "damaged_50.mp4"
+        damaged_50.write_bytes(damaged_bytes)
+
+        bad_json = root / "damaged_report.json"
+        bad_md = root / "damaged_report.md"
+        bad_rc = main(
+            [
+                "--ffmpeg",
+                ffmpeg,
+                "--ffprobe",
+                ffprobe,
+                "--work-dir",
+                str(root / "damaged_work"),
+                "--input",
+                f"damaged={damaged_50}",
+                "--profiles",
+                "x265-superfast-crf28",
+                "--concurrency",
+                "1",
+                "--threads-per-worker",
+                "1",
+                "--json-out",
+                str(bad_json),
+                "--md-out",
+                str(bad_md),
+            ]
+        )
+        assert bad_rc != 0, "Expected non-zero exit code on incomplete encode"
+        bad_rep = json.loads(bad_json.read_text())
+        assert bad_rep["single_runs"] == [], bad_rep["single_runs"]
+        assert bad_rep["concurrent_runs"] == [], bad_rep["concurrent_runs"]
+        assert bad_rep["backlog_projections"] == [], bad_rep["backlog_projections"]
+        assert len(bad_rep.get("failed_runs", [])) == 2, bad_rep.get("failed_runs")
+        bad_md_text = bad_md.read_text()
+        assert "Failed / incomplete encodes" in bad_md_text, bad_md_text
+        assert "## Single-job results" not in bad_md_text, bad_md_text
+
+        short_49 = root / "short_49.mkv"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(damaged_50),
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "superfast",
+                "-x265-params",
+                "log-level=error",
+                "-c:a",
+                "copy",
+                str(short_49),
+            ],
+            check=True,
+        )
+        try:
+            main(
+                [
+                    "--ffmpeg",
+                    ffmpeg,
+                    "--ffprobe",
+                    ffprobe,
+                    "--score-pair",
+                    str(short_49),
+                    str(clean_50),
+                ]
+            )
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("Expected --score-pair to reject mismatched frame counts")
+
+        # Smoke mode must also fail (non-zero) if an encode drops audio packets or frames.
+        fake_ffmpeg = root / "ffmpeg_drop_audio.py"
+        fake_ffmpeg.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys\n"
+            f"real = {ffmpeg!r}\n"
+            "args = sys.argv[1:]\n"
+            "if '-c:a' in args and ('libsvtav1' in args or 'libx265' in args):\n"
+            "    idx = args.index('-c:a')\n"
+            "    args = args[:idx] + ['-an'] + args[idx+2:]\n"
+            "raise SystemExit(subprocess.call([real, *args]))\n"
+        )
+        fake_ffmpeg.chmod(0o755)
+        smoke_bad_rc = main(
+            [
+                "--ffmpeg",
+                str(fake_ffmpeg),
+                "--ffprobe",
+                ffprobe,
+                "--smoke",
+                "--font",
+                str(resolved_font),
+                "--profiles",
+                "x265-veryfast-crf28",
+                "--concurrency",
+                "1",
+                "--threads-per-worker",
+                "1",
+            ]
+        )
+        assert smoke_bad_rc != 0, "Expected --smoke to fail when audio packets are missing"
+        print("self-test incomplete-encode-rejection: PASS")
+
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
@@ -1773,7 +2304,7 @@ def main(argv: list[str] | None = None) -> int:
     ffprobe = detect_tool(args.ffprobe, "ffprobe")
 
     if args.self_test:
-        run_self_tests(ffmpeg, ffprobe)
+        run_self_tests(ffmpeg, ffprobe, font_path=args.font)
         return 0
     caps = ffmpeg_capabilities(ffmpeg)
     has_xpsnr = bool(caps["filters"]["xpsnr"]) and args.xpsnr
@@ -1781,6 +2312,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.score_pair:
         dist, ref = Path(args.score_pair[0]), Path(args.score_pair[1])
+        dist_info = probe_media(ffprobe, dist)
+        ref_info = probe_media(ffprobe, ref)
+        if (
+            int(dist_info["video_frames"]) <= 0
+            or dist_info["video_frames"] != ref_info["video_frames"]
+        ):
+            raise SystemExit(
+                f"--score-pair requires matching non-zero video frame counts, "
+                f"got distorted={dist_info['video_frames']} vs reference={ref_info['video_frames']}"
+            )
         scores = evaluate_quality(
             ffmpeg,
             dist,
@@ -1814,11 +2355,19 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"Unknown profile: {name}")
 
     conc_counts = [int(x.strip()) for x in args.concurrency.split(",") if x.strip()]
+    for workers in conc_counts:
+        if workers <= 0:
+            raise SystemExit(f"--concurrency worker counts must be >= 1, got {workers}")
+    if args.concurrency_only and not conc_counts:
+        raise SystemExit("--concurrency-only requires --concurrency")
     conc_profile_names = (
         [x.strip() for x in args.concurrency_profiles.split(",") if x.strip()]
         if args.concurrency_profiles
         else profile_names
     )
+    for name in conc_profile_names:
+        if name not in DEFAULT_PROFILES:
+            raise SystemExit(f"Unknown profile: {name}")
 
     tmp_ctx = (
         tempfile.TemporaryDirectory(prefix="ephemera-archival-bench-")
@@ -1827,6 +2376,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     work_dir = Path(args.work_dir) if args.work_dir else Path(tmp_ctx.name)
     work_dir.mkdir(parents=True, exist_ok=True)
+    separate_out_dir: Path | None = None
 
     try:
         report: dict[str, object] = {
@@ -1837,20 +2387,25 @@ def main(argv: list[str] | None = None) -> int:
             "single_runs": [],
             "concurrent_runs": [],
             "backlog_projections": [],
+            "failed_runs": [],
         }
 
         raw_clips: dict[str, Path] = {}
         if args.generate_synthetic:
-            raw_clips.update(
-                generate_synthetic_corpus(
-                    ffmpeg,
-                    work_dir / "synthetic",
-                    duration=args.duration,
-                    width=args.width,
-                    height=args.height,
-                    fps=args.fps,
+            try:
+                raw_clips.update(
+                    generate_synthetic_corpus(
+                        ffmpeg,
+                        work_dir / "synthetic",
+                        duration=args.duration,
+                        width=args.width,
+                        height=args.height,
+                        fps=args.fps,
+                        font_path=args.font,
+                    )
                 )
-            )
+            except RuntimeError as exc:
+                raise SystemExit(str(exc)) from exc
         for spec in args.input:
             if "=" not in spec:
                 raise SystemExit(f"--input must be name=path, got {spec!r}")
@@ -1862,13 +2417,25 @@ def main(argv: list[str] | None = None) -> int:
             raw_clips[name] = Path(path_str.strip())
 
         if not raw_clips:
-            raise SystemExit("Provide --input name=path, --generate-synthetic, or --smoke")
+            if args.probe_hw:
+                md = format_markdown_summary(report)
+                if args.json_out:
+                    Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n")
+                if args.md_out:
+                    Path(args.md_out).write_text(md + "\n")
+                if not args.md_out:
+                    print(md)
+                return 0
+            raise SystemExit(
+                "Provide --input name=path, --generate-synthetic, --smoke, or --probe-hw"
+            )
 
         norm_dir = work_dir / "normalized"
         norm_dir.mkdir(parents=True, exist_ok=True)
         if args.keep_outputs and tmp_ctx is not None:
             # Keep only the requested encodes when the scratch directory expires.
-            out_dir = Path(tempfile.mkdtemp(prefix="ephemera-encoded-"))
+            separate_out_dir = Path(tempfile.mkdtemp(prefix="ephemera-encoded-"))
+            out_dir = separate_out_dir
             print(f"Keeping encoded MKVs in {out_dir}", file=sys.stderr)
         else:
             out_dir = work_dir / "encoded"
@@ -1897,20 +2464,25 @@ def main(argv: list[str] | None = None) -> int:
                     single_par = resolve_worker_parallelism(
                         prof.codec, logical_cpus, 1, args.threads
                     )
-                    res = benchmark_single(
-                        ffmpeg,
-                        ffprobe,
-                        prof,
-                        clip_name,
-                        clip_path,
-                        clip_info,
-                        out_dir,
-                        threads=single_par,
-                        has_xpsnr=has_xpsnr,
-                        run_vmaf=run_vmaf,
-                        vmaf_subsample=args.vmaf_subsample,
-                        keep_outputs=args.keep_outputs,
-                    )
+                    try:
+                        res = benchmark_single(
+                            ffmpeg,
+                            ffprobe,
+                            prof,
+                            clip_name,
+                            clip_path,
+                            clip_info,
+                            out_dir,
+                            threads=single_par,
+                            has_xpsnr=has_xpsnr,
+                            run_vmaf=run_vmaf,
+                            vmaf_subsample=args.vmaf_subsample,
+                            keep_outputs=args.keep_outputs,
+                        )
+                    except IncompleteEncodeError as exc:
+                        report["failed_runs"].append(exc.record)
+                        print(f"[INVALID single] {exc}", file=sys.stderr, flush=True)
+                        continue
                     report["single_runs"].append(res)
                     print(
                         f"[single] {clip_name:18s} {pname:24s} {res['parallelism']:10s} "
@@ -1927,16 +2499,23 @@ def main(argv: list[str] | None = None) -> int:
                 tpw = resolve_worker_parallelism(
                     prof.codec, logical_cpus, workers, args.threads_per_worker
                 )
-                cres = benchmark_concurrent(
-                    ffmpeg,
-                    ffprobe,
-                    prof,
-                    clip_items,
-                    workers=workers,
-                    threads_per_worker=tpw,
-                    out_dir=out_dir,
-                    keep_outputs=args.keep_outputs,
-                )
+                try:
+                    cres = benchmark_concurrent(
+                        ffmpeg,
+                        ffprobe,
+                        prof,
+                        clip_items,
+                        workers=workers,
+                        threads_per_worker=tpw,
+                        out_dir=out_dir,
+                        keep_outputs=args.keep_outputs,
+                    )
+                except IncompleteEncodeError as exc:
+                    report["failed_runs"].append(exc.record)
+                    print(
+                        f"[INVALID conc={workers}] {exc}", file=sys.stderr, flush=True
+                    )
+                    continue
                 report["concurrent_runs"].append(cres)
                 print(
                     f"[conc={workers}] {pname:24s} {cres['parallelism']:>11s} "
@@ -1964,8 +2543,11 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.md_out).write_text(md + "\n")
         if not args.md_out:
             print("\n" + md)
-        return 0
+        return 1 if report["failed_runs"] else 0
     finally:
+        if separate_out_dir is not None and not any(separate_out_dir.iterdir()):
+            with contextlib.suppress(OSError):
+                separate_out_dir.rmdir()
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
