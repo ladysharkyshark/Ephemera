@@ -1830,18 +1830,21 @@ fn validate_video_coverage(
         let def_ticks_ceil = ((i128::from(def_ns) + scale - 1) / scale) as i64;
         let def_ticks_round = round_div_i128(i128::from(def_ns), scale).max(1);
 
-        // Leading frame must align with job start within one frame cadence.
-        if (sorted[0].0 - archive_origin_ticks).abs() > def_ticks_ceil + 2 {
+        // A whole number of frames needs only timestamp rounding slack.
+        // DefaultDuration itself may be rounded to integral nanoseconds.
+        let expected_frames = round_div_i128(job_duration_ns, i128::from(def_ns)).max(1);
+        let cadence_error = job_duration_ns - i128::from(expected_frames) * i128::from(def_ns);
+        let aligned = cadence_error.abs() <= scale / 2 + i128::from(expected_frames);
+        let slack = if aligned { 2 } else { def_ticks_ceil + 2 };
+        if sorted[0].0 - archive_origin_ticks > slack {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "video track {} starts at {} ticks instead of {}",
                 video_track.track_number, sorted[0].0, archive_origin_ticks
             ))));
         }
 
-        // Check total frame count against declared frame cadence.
-        let expected_frames = round_div_i128(job_duration_ns, i128::from(def_ns)).max(1);
         let actual_frames = i64::try_from(sorted.len())?;
-        if (actual_frames - expected_frames).abs() > 1 {
+        if (actual_frames - expected_frames).abs() > i64::from(!aligned) {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "video track {} has {actual_frames} frames, expected ~{expected_frames} for {expected_ticks}-tick span",
                 video_track.track_number
@@ -1863,7 +1866,6 @@ fn validate_video_coverage(
         let last = sorted.last().unwrap();
         let last_dur = last.1.unwrap_or(def_ticks_round);
         let covered_ticks = (last.0 - archive_origin_ticks) + last_dur;
-        let slack = def_ticks_ceil + 2;
         if (covered_ticks - expected_ticks).abs() > slack {
             return Err(Box::new(ArchiveError::IncompleteCoverage(format!(
                 "video track {} covers {covered_ticks} ticks, expected {expected_ticks} ticks",

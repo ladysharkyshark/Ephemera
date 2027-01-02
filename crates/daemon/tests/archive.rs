@@ -3068,6 +3068,41 @@ fn cross_recording_journal_is_rejected_on_stage_commit_and_finalize() -> Result<
 }
 
 #[test]
+fn aligned_video_job_requires_both_boundary_frames() -> Result<()> {
+    let dir = tempdir()?;
+    let mut journal = Journal::create(dir.path(), test_recording())?;
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let mut tracks = video_track_entry(1, Some(40_000_000))?;
+    tracks.extend(video_track_entry(2, Some(40_000_000))?);
+    for missing in [0, 24] {
+        let mut blocks = Vec::new();
+        for i in 0..25 {
+            blocks.push((1, i * 40, 0x80));
+            if i != missing {
+                blocks.push((2, i * 40, 0x80));
+            }
+        }
+        let stream = build_synthetic_mkv(&tracks, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["short".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn video_frame_at_or_beyond_job_exclusive_end_is_rejected() -> Result<()> {
     let dir = tempdir()?;
     let tracks_1v = video_track_entry(1, Some(40_000_000))?;
