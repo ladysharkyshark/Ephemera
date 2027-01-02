@@ -1,6 +1,6 @@
 # Ephemera
 
-Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md) and [archives chat and moderation events](docs/chat.md). The [Wayland player](docs/desktop.md) lets you rewind while capture continues, catch up at your preferred speed and resume later. A [journal](docs/recording.md) keeps interrupted recordings recoverable. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
+Ephemera is a Linux livestream DVR in development. The daemon [monitors subscribed Kick channels](docs/subscriptions.md), [records original video and audio fragments](docs/capture.md), [encodes progressive Matroska archives](docs/encoding.md) and [archives chat and moderation events](docs/chat.md). The [Wayland player](docs/desktop.md) lets you rewind while capture continues, catch up at your preferred speed and resume later. A [journal](docs/recording.md) keeps interrupted recordings recoverable. See the [design](PLAN.md), [Kick discovery probe](docs/kick.md) and [playback experiments](experiments/README.md).
 
 ## Run the daemon
 

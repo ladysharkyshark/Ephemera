@@ -84,18 +84,20 @@ pub(super) async fn inspect(job: &Job, data: &[u8], broadcast: &str) -> Result<S
     let first_pts = first.pts.ok_or("missing presentation time")?;
     let mut last = first_pts;
     let mut count = 0;
+    let mut pts_sorted = Vec::new();
     for p in std::iter::once(first).chain(packets) {
         if p.flags.contains('C') {
             return Err("corrupt packet".into());
         }
-        let end = p
-            .pts
-            .ok_or("missing packet timestamp")?
+        let pts = p.pts.ok_or("missing packet timestamp")?;
+        let end = pts
             .checked_add(p.duration.unwrap_or(0))
             .ok_or("packet timestamp overflow")?;
         last = last.max(end);
+        pts_sorted.push(pts);
         count += 1;
     }
+    pts_sorted.sort_unstable();
     let seconds = (job.span.end - job.span.start) as f64 / 1_000_000.;
     let observed = last.abs_diff(first_pts) as f64 / f64::from(ticks_per_second);
     let id = |rendition: String| FragmentId {
@@ -113,6 +115,11 @@ pub(super) async fn inspect(job: &Job, data: &[u8], broadcast: &str) -> Result<S
         {
             return Err("incomplete video duration".into());
         }
+        let frame_shortfall = (f64::from(count) - seconds * fps).abs() > 0.5;
+        let max_gap_ticks = 1.5 * f64::from(ticks_per_second) / fps;
+        let interior_drop = pts_sorted
+            .windows(2)
+            .any(|w| (w[1] - w[0]) as f64 > max_gap_ticks);
         let video = Video {
             codec: codec(stream)?,
             width: source.width.try_into()?,
@@ -126,7 +133,10 @@ pub(super) async fn inspect(job: &Job, data: &[u8], broadcast: &str) -> Result<S
             video,
             audio,
             needs_preroll: !first.flags.contains('K'),
-            quality: if source.frame_rate > 0. && fps + 0.15 < source.frame_rate {
+            quality: if (source.frame_rate > 0. && fps + 0.15 < source.frame_rate)
+                || frame_shortfall
+                || interior_drop
+            {
                 Quality::Degraded
             } else {
                 job.quality

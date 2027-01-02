@@ -74,6 +74,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert volume["forecast_bytes"] == volume["writing_bytes"] == 0
                 filesystem = os.statvfs(archive)
                 assert volume["available_bytes"] <= filesystem.f_blocks * filesystem.f_frsize
+                conn.request("GET", "/encoding")
+                response = conn.getresponse()
+                assert response.status == 200
+                enc = json.load(response)
+                assert enc["default_profile"] == "balanced" and not enc["paused"]
+                assert enc["max_workers"] == 1 and enc["target_job_seconds"] == 120
+                assert enc["nice"] == 10 and enc["pending_hours"] == 0.0
+                conn.request(
+                    "PATCH",
+                    "/encoding",
+                    json.dumps({"paused": True, "channel_profiles": {"example": "fast"}}),
+                    {"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                assert response.status == 200
+                edited = json.load(response)
+                assert edited["paused"] is True and edited["channel_profiles"] == {"example": "fast"}
                 conn.close()
                 assert archive.is_dir() and not (root / "recordings").exists()
                 assert not list(archive.iterdir())
@@ -98,6 +115,11 @@ with tempfile.TemporaryDirectory() as tmp:
         ('archive_dir = "recordings"\nlistne = "0.0.0.0:80"', "listne"),
         ('archive_dir = "recordings"\n[storage]\nretention = "delete_expired"', "expiry"),
         ('archive_dir = "recordings"\n[storage]\nretention = "delete_all"', "retention"),
+        ('archive_dir = "recordings"\n[encoding]\nmax_workers = 0', "max_workers"),
+        ('archive_dir = "recordings"\n[encoding]\ntarget_job_seconds = 1', "target_job_seconds"),
+        ('archive_dir = "recordings"\n[encoding]\nnice = 25', "nice"),
+        ('archive_dir = "recordings"\n[encoding]\ndefault_profile = "ultra"', "default_profile"),
+        ('archive_dir = "recordings"\n[encoding]\nprofiles = { "Upper" = "fast" }', "channel"),
     ]:
         if contents is None:
             config.unlink()

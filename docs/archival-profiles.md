@@ -329,29 +329,56 @@ and the measured 3-stream aggregate throughput on the Ryzen 5 2600:
 
 ## 6. Exact repeatable FFmpeg arguments for #15
 
-For each ~2-minute random-access-aligned source window (with `GOP = round(2 * fps)`):
+For each ~2-minute random-access-aligned source window already carrying
+`AudioSpecificConfig` (for example a remuxed reference MKV/MP4, with
+`GOP = round(2 * fps)`):
 
 ```sh
 # Default ("balanced") — SVT-AV1 preset 8, CRF 44, 5 Mbit/s cap, SCC enabled, audio copy
 ffmpeg -v error -i "$INPUT" \
-  -map 0:v:0 -map 0:a:0? -fps_mode passthrough -c:a copy \
+  -map 0:v:0 -map 0:a? -fps_mode passthrough -c:a copy \
   -c:v libsvtav1 -pix_fmt yuv420p -preset 8 -crf 44 -g "$GOP" \
   -svtav1-params "mbr=5000" \
-  -flags +global_header -f matroska -write_crc32 0 -
+  -flags +global_header -f matroska -avoid_negative_ts disabled -live 1 -write_crc32 0 -
 
 # High-throughput ("fast") — SVT-AV1 preset 9, CRF 46, 5 Mbit/s cap, audio copy
 ffmpeg -v error -i "$INPUT" \
-  -map 0:v:0 -map 0:a:0? -fps_mode passthrough -c:a copy \
+  -map 0:v:0 -map 0:a? -fps_mode passthrough -c:a copy \
   -c:v libsvtav1 -pix_fmt yuv420p -preset 9 -crf 46 -g "$GOP" \
   -svtav1-params "mbr=5000" \
-  -flags +global_header -f matroska -write_crc32 0 -
+  -flags +global_header -f matroska -avoid_negative_ts disabled -live 1 -write_crc32 0 -
 
 # Quality ("quality") — SVT-AV1 preset 8, CRF 46, VQ tuning (uncapped), audio copy
 ffmpeg -v error -i "$INPUT" \
-  -map 0:v:0 -map 0:a:0? -fps_mode passthrough -c:a copy \
+  -map 0:v:0 -map 0:a? -fps_mode passthrough -c:a copy \
   -c:v libsvtav1 -pix_fmt yuv420p -preset 8 -crf 46 -g "$GOP" \
   -svtav1-params "tune=0" \
-  -flags +global_header -f matroska -write_crc32 0 -
+  -flags +global_header -f matroska -avoid_negative_ts disabled -live 1 -write_crc32 0 -
+```
+
+### Streaming directly from raw MPEG-TS (`source/*.ts`) without temp files
+
+In MPEG-TS, AAC is framed as ADTS without stream-level extradata. Writing
+directly to a non-seekable Matroska stdout pipe (`-f matroska -`) fails with
+`Error parsing AAC extradata` even with `-bsf:a aac_adtstoasc`, because
+`matroska` emits `Tracks` (`CodecPrivate`) before packet 0's `aac_adtstoasc`
+side data arrives. In [pipeline.rs](../crates/daemon/src/encoding/pipeline.rs),
+`ephemerad` pipes a zero-disk `delay_moov` fragmented MP4 stage (which waits
+one GOP in memory for `AudioSpecificConfig` and slices compressed packets to
+the half-open 90 kHz video cut window `[T0, T1)` so pre-video audio packets
+before `CodecDelay` are dropped cleanly) directly into the SVT-AV1 encoder:
+
+```sh
+cat video-*.ts | ffmpeg -v error -nostdin -f mpegts -i pipe:0 \
+  -map 0:v:0 -map 0:a? -c copy -copyts -avoid_negative_ts disabled \
+  -bsf:v "noise=drop=lt(pts\,$T0)+gte(pts\,$T1)" \
+  -bsf:a "noise=drop=lt(pts\,$T0)+gte(pts\,$T1),aac_adtstoasc" \
+  -f mp4 -movflags delay_moov+frag_keyframe+default_base_moof+skip_trailer pipe:1 \
+| ffmpeg -v error -nostdin -f mp4 -i pipe:0 \
+  -map 0:v:0 -map 0:a? -copyts -fps_mode passthrough -c:a copy \
+  -c:v libsvtav1 -pix_fmt yuv420p -preset 8 -crf 44 -g "$GOP" \
+  -svtav1-params "mbr=5000" \
+  -flags +global_header -f matroska -avoid_negative_ts disabled -live 1 -write_crc32 0 -
 ```
 
 When spawning more than one simultaneous SVT-AV1 worker on a 6C/12T host, append

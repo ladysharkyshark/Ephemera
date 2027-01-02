@@ -1,5 +1,6 @@
 mod archive;
 mod chat;
+mod encoding;
 mod playback;
 mod retention;
 mod sources;
@@ -7,6 +8,7 @@ mod sources;
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -19,6 +21,10 @@ pub use archive::{
     ArchiveStreamState, archive_snapshot, validate_archive_file_name,
 };
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
+pub use encoding::{
+    NextEncodeJob, PlannedEncodeJob, RecordingEncodePlan, SeparateAudioInput,
+    inspect_encoding_recording,
+};
 pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
 pub use retention::{
     OwnedRecording, archive_files, finish_recording, owned_recording, owned_sources,
@@ -44,6 +50,7 @@ fn connect(directory: &Path, create: bool) -> Result<Connection> {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let db = Connection::open_with_flags(directory.join("journal.sqlite3"), flags)?;
+    db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(db)
@@ -51,10 +58,12 @@ fn connect(directory: &Path, create: bool) -> Result<Connection> {
 
 /// HTTP readers must never initialize, upgrade or recover a recording.
 fn reader(directory: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
+    let db = Connection::open_with_flags(
         directory.join("journal.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?)
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
 }
 
 fn journal_version(db: &Connection) -> Result<i64> {
@@ -117,27 +126,48 @@ impl Journal {
 
     /// Reconnecting must preserve both the original start and first capture.
     pub fn open(directory: &Path, expected: &BroadcastId) -> Result<Self> {
+        let (db, recording) = Self::open_upgraded(directory, expected)?;
+        Self::load(db, recording, directory)
+    }
+
+    /// Open a recording journal for incremental Matroska archive operations
+    /// without touching `source/*.part` staging files owned by an active
+    /// capture worker.
+    pub fn open_archive(directory: &Path, expected: &BroadcastId) -> Result<Self> {
+        let (db, recording) = Self::open_upgraded(directory, expected)?;
+        Ok(Self {
+            db,
+            recording,
+            directory: directory.to_owned(),
+            unchecked: Vec::new(),
+        })
+    }
+
+    fn open_upgraded(directory: &Path, expected: &BroadcastId) -> Result<(Connection, Recording)> {
         let mut db = connect(directory, false)?;
         let version = journal_version(&db)?;
         let recording = Self::read_recording(&db, expected)?;
         if version < VERSION {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version == 1 {
-                tx.execute_batch(include_str!("sources.sql"))?;
+            let current = journal_version(&tx)?;
+            if current < VERSION {
+                if current == 1 {
+                    tx.execute_batch(include_str!("sources.sql"))?;
+                }
+                if current < 3 {
+                    tx.execute_batch(include_str!("chat.sql"))?;
+                }
+                if current < 4 {
+                    tx.execute_batch(include_str!("playback.sql"))?;
+                }
+                if current < 5 {
+                    tx.execute_batch(include_str!("retention.sql"))?;
+                }
+                tx.execute_batch(include_str!("archive.sql"))?;
             }
-            if version < 3 {
-                tx.execute_batch(include_str!("chat.sql"))?;
-            }
-            if version < 4 {
-                tx.execute_batch(include_str!("playback.sql"))?;
-            }
-            if version < 5 {
-                tx.execute_batch(include_str!("retention.sql"))?;
-            }
-            tx.execute_batch(include_str!("archive.sql"))?;
             tx.commit()?;
         }
-        Self::load(db, recording, directory)
+        Ok((db, recording))
     }
 
     fn read_recording(db: &Connection, expected: &BroadcastId) -> Result<Recording> {
@@ -249,6 +279,39 @@ impl Journal {
     /// Chat history may arrive before any media and in any order.
     pub fn observe_chat(&mut self, utc_us: i64) -> Result<()> {
         Self::observe_chat_on(&self.db, utc_us)
+    }
+
+    /// Flag a verified or repaired video interval as `Quality::Degraded` when
+    /// dropped frames are detected so VOD repair can replace it and the
+    /// archive frontier holds without loosening coverage checks.
+    pub fn mark_interval_degraded(&mut self, start_us: i64) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT fragment FROM intervals
+                 WHERE start_us = ?1 AND recovery IN ('verified', 'repaired')",
+                [start_us],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let mut frag: super::Fragment = serde_json::from_str(&raw)?;
+        if frag.quality == super::Quality::Degraded {
+            return Ok(false);
+        }
+        frag.quality = super::Quality::Degraded;
+        let updated = serde_json::to_string(&frag)?;
+        tx.execute(
+            "UPDATE intervals SET fragment = ?1 WHERE start_us = ?2",
+            params![updated, start_us],
+        )?;
+        tx.execute("UPDATE recording SET revision = revision + 1", [])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn observe_chat_on(db: &Connection, utc_us: i64) -> Result<()> {

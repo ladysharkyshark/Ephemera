@@ -31,11 +31,15 @@ impl Journal {
 pub struct SourceFile {
     pub span: Range<i64>,
     pub bytes: u64,
-    track: String,
-    digest: [u8; 32],
+    pub(super) track: String,
+    pub(super) digest: [u8; 32],
 }
 
 impl SourceFile {
+    pub fn file_name(&self) -> Result<String> {
+        super::sources::file_name(&self.track, self.span.start)
+    }
+
     pub fn read(&self, directory: &Path) -> Result<Vec<u8>> {
         let source = directory.join("source");
         let path = source.join(super::sources::file_name(&self.track, self.span.start)?);

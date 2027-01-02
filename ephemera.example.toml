@@ -14,3 +14,13 @@ retention = "notify"
 pinned = []
 # expire_after_days = 30
 # minimum_free_by_path = { "kick" = 10_000_000_000 }
+
+# Progressive Matroska archival alongside capture. See docs/encoding.md and
+# docs/archival-profiles.md. Profiles: "balanced", "fast", "quality", "off".
+[encoding]
+default_profile = "balanced"
+max_workers = 1
+target_job_seconds = 120
+nice = 10
+paused = false
+# profiles = { "example" = "fast", "source-only-channel" = "off" }

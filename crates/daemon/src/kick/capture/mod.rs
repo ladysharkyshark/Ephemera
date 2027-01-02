@@ -120,11 +120,14 @@ impl Job {
         {
             if source.frame_rate == 0. {
                 let format = &video.video;
-                video.quality = journal.observe_quality(
+                let observed = journal.observe_quality(
                     format.height.into(),
                     format.width.into(),
                     i64::from(format.fps_num) * 1000 / i64::from(format.fps_den),
                 )?;
+                if video.quality != Quality::Degraded {
+                    video.quality = observed;
+                }
             }
             if self.edge {
                 let declared: Vec<_> = source.audio.iter().map(|a| a.id.as_str()).collect();

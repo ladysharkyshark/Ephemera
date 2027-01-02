@@ -3,7 +3,7 @@ mod retention;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use capacity::{Policy, Reservation, Storage};
+pub(crate) use capacity::{EncodeWriting, Policy, Reservation, Storage};
 
 use std::fs::{self, File};
 use std::io::{self, Write};
