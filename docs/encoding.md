@@ -96,6 +96,9 @@ Content-Type: application/json
   After 5 consecutive failures at the same frontier (or an incompatible
   track change), the recording enters `blocked` until policy is updated
   or the daemon restarts.
+- A job that comes up short only marks footage degraded when both FFmpeg
+  processes exited cleanly and every source file was read. A killed
+  process or an unreadable file is retried like any other failure.
 - On startup, the scheduler inspects existing recordings before launching
   workers, truncating any uncommitted tail bytes beyond `committed_bytes`,
   recovering interrupted header mutations, and reconciling abandoned

@@ -417,7 +417,8 @@ fn is_video_coverage_error(err: &(dyn std::error::Error + 'static)) -> bool {
 /// Pinpoint which source segment(s) in `planned.video_files` have dropped
 /// frames or interior/boundary frame gaps and flag them `Quality::Degraded`
 /// in `journal.sqlite3` so clean prefixes can commit and the archive holds
-/// at the degraded interval for VOD repair.
+/// at the degraded interval for VOD repair. Marks nothing unless every segment
+/// could be inspected, since a failed read or probe says nothing about frames.
 fn mark_degraded_video_segments(
     journal: &mut Journal,
     directory: &Path,
@@ -425,12 +426,12 @@ fn mark_degraded_video_segments(
 ) -> usize {
     let fps = f64::from(planned.video.fps_num) / f64::from(planned.video.fps_den.max(1));
     let max_gap_ticks = 1.5 * f64::from(planned.ticks_per_second) / fps;
-    let mut marked = 0usize;
+    let mut degraded = Vec::new();
     let mut prev_last_pts: Option<i64> = None;
 
     for vf in &planned.video_files {
         let Ok(bytes) = vf.read(directory) else {
-            continue;
+            return 0;
         };
         let probe = Command::new("ffprobe")
             .args([
@@ -458,44 +459,34 @@ fn mark_degraded_video_segments(
                 }
                 child.wait_with_output()
             });
-        let mut degraded = false;
-        if let Ok(out) = probe
-            && out.status.success()
+        let Some(out) = probe.ok().filter(|out| out.status.success()) else {
+            return 0;
+        };
+        let mut pts: Vec<i64> = std::str::from_utf8(&out.stdout)
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| l.trim().parse::<i64>().ok())
+            .collect();
+        pts.sort_unstable();
+        let seg_seconds = (vf.span.end - vf.span.start) as f64 / 1_000_000.0;
+        if (pts.len() as f64 - seg_seconds * fps).abs() > 0.5
+            || pts.windows(2).any(|w| (w[1] - w[0]) as f64 > max_gap_ticks)
+            || prev_last_pts
+                .zip(pts.first().copied())
+                .is_some_and(|(prev, first)| (first - prev) as f64 > max_gap_ticks)
         {
-            let mut pts: Vec<i64> = std::str::from_utf8(&out.stdout)
-                .unwrap_or("")
-                .lines()
-                .filter_map(|l| l.trim().parse::<i64>().ok())
-                .collect();
-            pts.sort_unstable();
-            let seg_seconds = (vf.span.end - vf.span.start) as f64 / 1_000_000.0;
-            if (pts.len() as f64 - seg_seconds * fps).abs() > 0.5
-                || pts.windows(2).any(|w| (w[1] - w[0]) as f64 > max_gap_ticks)
-                || prev_last_pts
-                    .zip(pts.first().copied())
-                    .is_some_and(|(prev, first)| (first - prev) as f64 > max_gap_ticks)
-            {
-                degraded = true;
-            }
-            prev_last_pts = pts.last().copied();
+            degraded.push(vf.span.start);
         }
-        if degraded
-            && journal
-                .mark_interval_degraded(vf.span.start)
-                .unwrap_or(false)
-        {
-            marked += 1;
-        }
+        prev_last_pts = pts.last().copied();
     }
 
-    if marked == 0 {
-        for vf in &planned.video_files {
-            if journal
-                .mark_interval_degraded(vf.span.start)
-                .unwrap_or(false)
-            {
-                marked += 1;
-            }
+    if degraded.is_empty() {
+        degraded.extend(planned.video_files.iter().map(|vf| vf.span.start));
+    }
+    let mut marked = 0usize;
+    for start_us in degraded {
+        if journal.mark_interval_degraded(start_us).unwrap_or(false) {
+            marked += 1;
         }
     }
     marked
@@ -774,6 +765,9 @@ fn execute_job_inner(
         }
     };
     apply_low_priority(&p2, nice);
+    // Close our copy of the pipe between the stages, so the demuxer exits if
+    // the encoder dies.
+    drop(cmd2);
 
     let p2_stdout = p2.stdout.take().unwrap();
     let p2_stderr = p2.stderr.take().unwrap();
@@ -826,7 +820,12 @@ fn execute_job_inner(
     };
     let stage_result = writer.stage_job_from_reader(&mut journal, reader, &planned.job_spec);
 
-    if stage_result.is_err() || cancel.is_cancelled() {
+    // Short video is only evidence of dropped frames if both processes finished
+    // cleanly, so let them exit on their own to learn their real status.
+    let video_short = stage_result
+        .as_ref()
+        .is_err_and(|err| is_video_coverage_error(&**err));
+    if (stage_result.is_err() && !video_short) || cancel.is_cancelled() {
         // Ensure upstream children unblock and exit promptly when the consumer stops early.
         if let Some(child) = cancel.stage2.lock().unwrap().as_mut() {
             let _ = child.kill();
@@ -875,7 +874,12 @@ fn execute_job_inner(
             } else if let Err(feed_err) = &feeder_res {
                 detail = format!("{detail} ({})", sanitize_error(feed_err));
             }
-            if is_video_coverage_error(&*err)
+            let inputs_complete = feeder_res.is_ok()
+                && sep_err.is_none()
+                && matches!(&status1, Ok(s) if s.success())
+                && matches!(&status2, Ok(s) if s.success());
+            if video_short
+                && inputs_complete
                 && mark_degraded_video_segments(&mut journal, directory, planned) > 0
             {
                 return JobOutcome::MarkedDegraded(detail);

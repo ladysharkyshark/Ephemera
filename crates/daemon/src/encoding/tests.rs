@@ -1357,6 +1357,92 @@ fn cancelling_a_running_job_stops_promptly_and_leaves_it_retryable() {
 }
 
 #[test]
+fn interrupted_encodes_are_retried_without_marking_clean_footage_degraded() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("fixture");
+    fs::create_dir_all(&media_dir).unwrap();
+    let (videos, _) = generate_hls_fixture(&media_dir, 5, false);
+    let archive_root = dir.path().join("archive");
+    fs::create_dir_all(&archive_root).unwrap();
+    let rec_dir = seed_completed_recording(&archive_root, "flaky-rec", "flaky", &videos);
+    let exp = BroadcastId {
+        platform: "kick".into(),
+        id: "flaky-rec".into(),
+    };
+    let plan = inspect_encoding_recording(&rec_dir, &exp, 10 * SEC).unwrap();
+    let NextEncodeJob::Ready(planned) = plan.next.clone() else {
+        panic!("expected ready job");
+    };
+    let run = |bin: &Path| {
+        super::pipeline::execute_job(
+            &rec_dir,
+            &exp,
+            &planned,
+            ArchivalProfile::Fast,
+            1,
+            0,
+            bin,
+            super::pipeline::JobCancel::new(),
+            None,
+        )
+    };
+    let assert_retryable = |case: &str, outcome| {
+        match outcome {
+            super::pipeline::JobOutcome::RetryableFailure(_) => {}
+            super::pipeline::JobOutcome::MarkedDegraded(msg) => {
+                panic!("{case}: clean footage marked degraded: {msg}")
+            }
+            _ => panic!("{case}: expected a retryable failure"),
+        }
+        assert_eq!(
+            inspect_encoding_recording(&rec_dir, &exp, 10 * SEC)
+                .unwrap()
+                .next,
+            plan.next,
+            "{case}: the same job must stay ready"
+        );
+    };
+
+    // Either process can die after passing on a clean but short stream.
+    for (case, encoder, demuxer) in [
+        (
+            "killed demuxer",
+            "exec ffmpeg \"$@\"",
+            "ffmpeg \"$@\" | head -c 90000; kill -9 $$",
+        ),
+        (
+            "killed encoder",
+            "head -c 90000 | ffmpeg \"$@\"; kill -9 $$",
+            "exec ffmpeg \"$@\"",
+        ),
+    ] {
+        let bin = dir.path().join(case.replace(' ', "-"));
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*libsvtav1*) {encoder} ;;\n*) {demuxer} ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_retryable(case, run(&bin));
+    }
+
+    let source = rec_dir
+        .join("source")
+        .join(planned.video_files[2].file_name().unwrap());
+    let hidden = dir.path().join("hidden.ts");
+    fs::rename(&source, &hidden).unwrap();
+    assert_retryable("unreadable source", run(Path::new("ffmpeg")));
+    fs::rename(&hidden, &source).unwrap();
+
+    assert!(matches!(
+        run(Path::new("ffmpeg")),
+        super::pipeline::JobOutcome::Committed { .. }
+    ));
+}
+
+#[test]
 fn mid_recording_profile_switch_preserves_av1_codec_private_compatibility() {
     let dir = tempdir().unwrap();
     let media_dir = dir.path().join("fixture");
