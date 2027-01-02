@@ -448,8 +448,8 @@ fn open_or_create_intent_file(
 /// Open an existing journal-committed archive stream without creating it,
 /// acquire an exclusive OS lock BEFORE touching or recovering bytes, revalidate
 /// ownership and the latest checkpoint UNDER the lock, recover any interrupted
-/// header mutation recorded in `archive_header_journal`, truncate only
-/// uncommitted tail bytes, and verify the committed `Tracks` header.
+/// header mutation recorded in `archive_header_journal` and truncate only
+/// uncommitted tail bytes after verifying the immutable `Tracks` header.
 fn open_and_verify_existing_stream(
     journal: &mut Journal,
     stream: &str,
@@ -471,7 +471,10 @@ fn open_and_verify_existing_stream(
     let mut file = LockedFile::lock(raw, stream)?;
     let fmeta = file.metadata()?;
     let current = path.symlink_metadata()?;
-    if !current.is_file() || (current.dev(), current.ino()) != (fmeta.dev(), fmeta.ino()) {
+    if !current.is_file()
+        || fmeta.nlink() != 1
+        || (current.dev(), current.ino()) != (fmeta.dev(), fmeta.ino())
+    {
         return Err(format!(
             "committed archive file '{}' changed before lock was acquired",
             expected.file_name
@@ -500,6 +503,24 @@ fn open_and_verify_existing_stream(
             state.file_name, state.committed_bytes
         )
         .into());
+    }
+
+    // Header repair and tail truncation are destructive. Check the immutable
+    // Tracks element first, including during interrupted finalization.
+    let tracks_pos = state
+        .segment_data_offset
+        .checked_add(state.tracks_offset)
+        .ok_or("invalid Tracks offset")?;
+    file.seek(SeekFrom::Start(tracks_pos))?;
+    let header =
+        ebml::read_header(&mut *file)?.ok_or("missing Tracks element at committed checkpoint")?;
+    if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
+        return Err("committed Tracks header does not match journal".into());
+    }
+    let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
+    file.read_exact(&mut disk_tracks)?;
+    if file.stream_position()? > state.committed_bytes || disk_tracks != state.tracks_ebml {
+        return Err("committed Tracks payload does not match journal".into());
     }
 
     if !state.finalized {
@@ -543,19 +564,6 @@ fn open_and_verify_existing_stream(
         }
     }
 
-    // Verify committed Tracks bytes are still intact at tracks_offset.
-    let tracks_pos = state.segment_data_offset + state.tracks_offset;
-    file.seek(SeekFrom::Start(tracks_pos))?;
-    let header =
-        ebml::read_header(&mut *file)?.ok_or("missing Tracks element at committed checkpoint")?;
-    if header.id != id::TRACKS || header.size != Some(state.tracks_ebml.len() as u64) {
-        return Err("committed Tracks header does not match journal".into());
-    }
-    let mut disk_tracks = vec![0u8; state.tracks_ebml.len()];
-    file.read_exact(&mut disk_tracks)?;
-    if disk_tracks != state.tracks_ebml {
-        return Err("committed Tracks payload does not match journal".into());
-    }
     file.seek(SeekFrom::Start(state.committed_bytes))?;
     Ok((file, state))
 }
@@ -2458,6 +2466,47 @@ mod tests {
         }
         out.extend(element_bytes(id::CLUSTER, &cbody)?);
         Ok(out)
+    }
+
+    #[test]
+    fn recovery_preserves_a_replacement_even_with_a_pending_patch() -> Result<()> {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), sample_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(minimal_mkv_bytes()?),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["first".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let path = writer.path().to_owned();
+        let committed = writer.committed_bytes();
+        drop(writer);
+
+        let foreign = vec![0x55; committed as usize + 512];
+        std::fs::rename(&path, dir.path().join("original.mkv"))?;
+        std::fs::write(&path, &foreign)?;
+        for phase in [ArchiveHeaderPhase::Idle, ArchiveHeaderPhase::HeaderPatching] {
+            journal.set_archive_header_journal(
+                &ArchiveHeaderJournal {
+                    stream: MAIN_STREAM.into(),
+                    phase,
+                    tail_offset: committed,
+                    final_bytes: foreign.len() as u64,
+                },
+                false,
+            )?;
+            assert!(ArchiveWriter::open(&mut journal, ArchiveConfig::default()).is_err());
+            assert_eq!(std::fs::read(&path)?, foreign);
+            assert_eq!(
+                journal.archive_header_journal(MAIN_STREAM)?.unwrap().phase,
+                phase
+            );
+        }
+        Ok(())
     }
 
     #[test]
