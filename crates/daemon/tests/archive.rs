@@ -2939,3 +2939,397 @@ fn multi_video_initial_layout_validates_every_video_track() -> Result<()> {
     }
     Ok(())
 }
+
+fn audio_track_entry(
+    track_number: u64,
+    codec_id: &str,
+    sample_rate: f64,
+    channels: u64,
+    bit_depth: Option<u64>,
+    default_duration_ns: Option<u64>,
+    codec_delay_ns: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut ainfo = uint_element(id::CHANNELS, channels)?;
+    ainfo.extend(ebml::float64_element(id::SAMPLING_FREQUENCY, sample_rate));
+    if let Some(bd) = bit_depth {
+        ainfo.extend(uint_element(id::BIT_DEPTH, bd)?);
+    }
+    let mut entry = uint_element(id::TRACK_NUMBER, track_number)?;
+    entry.extend(uint_element(id::TRACK_UID, track_number)?);
+    entry.extend(uint_element(id::TRACK_TYPE, 2)?);
+    entry.extend(element_bytes(id::CODEC_ID, codec_id.as_bytes())?);
+    if let Some(dur) = default_duration_ns {
+        entry.extend(uint_element(id::DEFAULT_DURATION, dur)?);
+    }
+    if let Some(delay) = codec_delay_ns {
+        entry.extend(uint_element(id::CODEC_DELAY, delay)?);
+    }
+    entry.extend(element_bytes(id::AUDIO, &ainfo)?);
+    element_bytes(id::TRACK_ENTRY, &entry)
+}
+
+fn build_synthetic_mkv_with_payloads(
+    tracks_body: &[u8],
+    cluster_ts: u64,
+    blocks: &[(u64, i16, u8, &[u8])],
+) -> Result<Vec<u8>> {
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+    let mut out = element_bytes(id::EBML, &ebml_body)?;
+    out.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    out.extend(ephemerad::archive::cluster::encode_info(
+        1_000_000, None, None, None,
+    )?);
+    out.extend(element_bytes(id::TRACKS, tracks_body)?);
+    let mut cbody = uint_element(id::TIMESTAMP, cluster_ts)?;
+    for &(track, rel, flags, payload) in blocks {
+        let mut b = Vec::new();
+        ebml::push_vint(&mut b, track)?;
+        b.extend_from_slice(&rel.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(payload);
+        cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b)?);
+    }
+    out.extend(element_bytes(id::CLUSTER, &cbody)?);
+    Ok(out)
+}
+
+#[test]
+fn cross_recording_journal_is_rejected_on_stage_commit_and_finalize() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_a = dir.path().join("rec-a");
+    let rec_b = dir.path().join("rec-b");
+    let mut journal_a = Journal::create(&rec_a, test_recording())?;
+    let mut other_rec = test_recording();
+    other_rec.broadcast.id = "archive-test-2".into();
+    let mut journal_b = Journal::create(&rec_b, other_rec)?;
+
+    let tracks = video_track_entry(1, Some(40_000_000))?;
+    let job0 = build_synthetic_mkv(&tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    let spec0 = JobSpec {
+        source_span_us: 0..80_000,
+        source_fragments: vec!["seg-0".into()],
+        allow_gap_before: false,
+    };
+
+    let mut writer_a = ArchiveWriter::open(&mut journal_a, ArchiveConfig::default())?;
+
+    // 1. Passing recording B's journal to stage_job_from_reader on writer_a must fail.
+    assert!(
+        writer_a
+            .stage_job_from_reader(&mut journal_b, Cursor::new(job0.clone()), &spec0)
+            .is_err(),
+        "stage_job_from_reader must reject a journal belonging to another recording"
+    );
+
+    // 2. Stage with journal_a, then attempt commit_staged with journal_b -> must fail!
+    let staged = writer_a.stage_job_from_reader(&mut journal_a, Cursor::new(job0), &spec0)?;
+    assert!(
+        writer_a.commit_staged(&mut journal_b, staged).is_err(),
+        "commit_staged must reject a journal belonging to another recording"
+    );
+    assert!(
+        journal_b.archive_streams()?.is_empty(),
+        "recording B's journal must not receive recording A's archive checkpoint"
+    );
+    // Cleanly recover/commit on recording A.
+    writer_a.discard_pending_stage()?;
+    let job0_retry = build_synthetic_mkv(&tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    writer_a.commit_job_from_reader(&mut journal_a, Cursor::new(job0_retry), &spec0)?;
+
+    // 3. Passing recording B's journal to finalize on writer_a must fail.
+    assert!(
+        writer_a
+            .finalize(&mut journal_b, &FinalizeOptions::default())
+            .is_err(),
+        "finalize must reject a journal belonging to another recording"
+    );
+    assert!(journal_b.archive_streams()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn video_frame_at_or_beyond_job_exclusive_end_is_rejected() -> Result<()> {
+    let dir = tempdir()?;
+    let tracks_1v = video_track_entry(1, Some(40_000_000))?;
+    let spec_1s = JobSpec {
+        source_span_us: 0..1_000_000, // 1000 ms exclusive end -> valid 25 fps frames are 0..=960
+        source_fragments: vec!["seg-0".into()],
+        allow_gap_before: false,
+    };
+
+    // 1. Base video track with 26 frames at 0, 40, ..., 960, 1000 ms -> overlaps next job at 1000 ms!
+    {
+        let rec_dir = dir.path().join("base-overlap");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let blocks: Vec<(u64, i16, u8)> = (0..=25)
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        let stream = build_synthetic_mkv(&tracks_1v, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(&mut journal, Cursor::new(stream), &spec_1s)
+            .expect_err("26-frame 1000 ms job with frame at 1000 ms must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+
+    // 2. Companion video track with a frame at 1000 ms (job exclusive end) -> must also be rejected!
+    {
+        let rec_dir = dir.path().join("companion-overlap");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let job0_blocks: Vec<(u64, i16, u8)> = (0..25)
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(build_synthetic_mkv(&tracks_1v, 0, &job0_blocks)?),
+            &spec_1s,
+        )?;
+
+        let mut tracks_2v = tracks_1v.clone();
+        tracks_2v.extend(video_track_entry(2, Some(40_000_000))?);
+        let mut job1_blocks: Vec<(u64, i16, u8)> = (0..25)
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        for i in 0..=25 {
+            job1_blocks.push((2, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }));
+        }
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(build_synthetic_mkv(&tracks_2v, 0, &job1_blocks)?),
+                &JobSpec {
+                    source_span_us: 1_000_000..2_000_000,
+                    source_fragments: vec!["seg-1".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("companion video frame at exclusive end 1000 ms must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn late_first_audio_packet_near_job_end_is_rejected() -> Result<()> {
+    let dir = tempdir()?;
+    let mut tracks_av = video_track_entry(1, Some(40_000_000))?;
+    tracks_av.extend(audio_track_entry(
+        2,
+        "A_AAC",
+        48_000.0,
+        1,
+        Some(16),
+        Some(21_333_333),
+        None,
+    )?);
+
+    // 1. Base audio track: complete 1s video (0..=960 ms) + ONE AAC packet at 980 ms!
+    {
+        let rec_dir = dir.path().join("late-base-audio");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<(u64, i16, u8)> = (0..25)
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        blocks.push((2, 980, 0x80)); // 980 ms leading gap!
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(build_synthetic_mkv(&tracks_av, 0, &blocks)?),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["late-audio".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("single audio packet at 980 ms in 1s job must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::AudioContinuity(_))
+        ));
+    }
+
+    // 2. Late companion audio track starting with ONE AAC packet at 980 ms -> must also fail!
+    {
+        let rec_dir = dir.path().join("late-comp-audio");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let tracks_v = video_track_entry(1, Some(40_000_000))?;
+        let mut writer = ArchiveWriter::open(
+            &mut journal,
+            ArchiveConfig {
+                late_track_policy: LateTrackPolicy::IsolateCompanion,
+                ..ArchiveConfig::default()
+            },
+        )?;
+        let vblocks: Vec<(u64, i16, u8)> = (0..25)
+            .map(|i| (1, (i * 40) as i16, if i == 0 { 0x80 } else { 0x00 }))
+            .collect();
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(build_synthetic_mkv(&tracks_v, 0, &vblocks)?),
+            &JobSpec {
+                source_span_us: 0..1_000_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let mut job1_blocks = vblocks;
+        job1_blocks.push((2, 980, 0x80)); // 980 ms leading gap on companion!
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(build_synthetic_mkv(&tracks_av, 0, &job1_blocks)?),
+                &JobSpec {
+                    source_span_us: 1_000_000..2_000_000,
+                    source_fragments: vec!["seg-1".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("companion audio starting at 980 ms in 1s job must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::AudioContinuity(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pcm_audio_derives_coverage_and_unknown_audio_duration_is_rejected() -> Result<()> {
+    let dir = tempdir()?;
+    let v_payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let pcm_20ms = vec![0x55u8; 960 * 2]; // 960 samples @ 48 kHz mono 16-bit = 20 ms
+
+    // 1. PCM SimpleBlock without DefaultDuration: single 20 ms packet in 1s job -> must fail!
+    let mut tracks_pcm = video_track_entry(1, Some(40_000_000))?;
+    tracks_pcm.extend(audio_track_entry(
+        2,
+        "A_PCM/INT/LIT",
+        48_000.0,
+        1,
+        Some(16),
+        None,
+        None,
+    )?);
+    {
+        let rec_dir = dir.path().join("pcm-short");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<(u64, i16, u8, &[u8])> = (0..25)
+            .map(|i| {
+                (
+                    1,
+                    (i * 40) as i16,
+                    if i == 0 { 0x80 } else { 0x00 },
+                    &v_payload[..],
+                )
+            })
+            .collect();
+        blocks.push((2, 0, 0x80, &pcm_20ms));
+        let stream = build_synthetic_mkv_with_payloads(&tracks_pcm, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["pcm-short".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("single 20 ms PCM packet must not pass a 1s job");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+
+    // 2. Full 1s PCM without DefaultDuration (50 x 20 ms packets) -> derives coverage and succeeds!
+    {
+        let rec_dir = dir.path().join("pcm-full");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<(u64, i16, u8, &[u8])> = (0..25)
+            .map(|i| {
+                (
+                    1,
+                    (i * 40) as i16,
+                    if i == 0 { 0x80 } else { 0x00 },
+                    &v_payload[..],
+                )
+            })
+            .collect();
+        for k in 0..50 {
+            blocks.push((2, (k * 20) as i16, 0x80, &pcm_20ms));
+        }
+        let stream = build_synthetic_mkv_with_payloads(&tracks_pcm, 0, &blocks)?;
+        let out = writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(stream),
+            &JobSpec {
+                source_span_us: 0..1_000_000,
+                source_fragments: vec!["pcm-full".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        assert_eq!(out.cluster_count, 1);
+    }
+
+    // 3. Unknown audio codec without DefaultDuration or BlockDuration -> cannot establish coverage -> fail!
+    {
+        let mut tracks_unk = video_track_entry(1, Some(40_000_000))?;
+        tracks_unk.extend(audio_track_entry(
+            2,
+            "A_UNKNOWN_CUSTOM",
+            48_000.0,
+            1,
+            None,
+            None,
+            None,
+        )?);
+        let rec_dir = dir.path().join("unk-audio");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let mut blocks: Vec<(u64, i16, u8, &[u8])> = (0..25)
+            .map(|i| {
+                (
+                    1,
+                    (i * 40) as i16,
+                    if i == 0 { 0x80 } else { 0x00 },
+                    &v_payload[..],
+                )
+            })
+            .collect();
+        blocks.push((2, 0, 0x80, &v_payload));
+        let stream = build_synthetic_mkv_with_payloads(&tracks_unk, 0, &blocks)?;
+        let err = writer
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(stream),
+                &JobSpec {
+                    source_span_us: 0..1_000_000,
+                    source_fragments: vec!["unk-audio".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .expect_err("audio track whose packet duration cannot be established must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+    Ok(())
+}

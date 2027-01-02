@@ -325,6 +325,32 @@ pub fn estimate_audio_samples(
             1024
         };
         Some(per_frame * frames)
+    } else if matches!(
+        track.codec_id.as_str(),
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE"
+    ) {
+        let lacing = (block.flags >> 1) & 3;
+        if lacing == 0
+            && let Some(audio) = track.audio.as_ref()
+            && let Some(bit_depth) = audio.bit_depth
+            && bit_depth > 0
+            && bit_depth.is_multiple_of(8)
+            && (track.codec_id != "A_PCM/FLOAT/IEEE" || matches!(bit_depth, 32 | 64))
+            && audio.channels > 0
+        {
+            let bytes_per_sample_frame =
+                usize::try_from(audio.channels.checked_mul(bit_depth / 8)?).ok()?;
+            if bytes_per_sample_frame > 0
+                && !block.payload.is_empty()
+                && block.payload.len().is_multiple_of(bytes_per_sample_frame)
+            {
+                Some((block.payload.len() / bytes_per_sample_frame) as u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else if let Some(block_dur) = block.block_duration {
         let dur_ns = u128::from(block_dur) * u128::from(timestamp_scale_ns);
         Some(((dur_ns * u128::from(sample_rate) + 500_000_000) / 1_000_000_000) as u64)
@@ -415,6 +441,7 @@ impl AudioTrackContinuity {
         track: &TrackConfig,
         block: &ParsedBlock,
         archive_pts_ticks: i64,
+        job_origin_ns: i64,
         timestamp_scale_ns: u64,
         tolerance_ns: i64,
         at_cut: bool,
@@ -430,10 +457,11 @@ impl AudioTrackContinuity {
             .or_else(|| self.default_duration_ns.and_then(|d| i64::try_from(d).ok()));
         let digest: [u8; 32] = Sha256::digest(&block.payload).into();
 
-        // First audio packet ever written on this track.
+        // First audio packet ever written on this track: bound both leading
+        // CodecDelay pre-roll and any missing leading audio after job start.
         if self.packets_committed == 0 {
             let delay_i64 = i64::try_from(self.codec_delay_ns)?;
-            let min_allowed_ns = -(delay_i64 + scale);
+            let min_allowed_ns = job_origin_ns - delay_i64 - scale;
             if block_ns < min_allowed_ns && !at_cut {
                 return Err(format!(
                     "audio track {} starts before CodecDelay ({} ns < {} ns)",
@@ -441,11 +469,30 @@ impl AudioTrackContinuity {
                 )
                 .into());
             }
-            let base_ns = if self.codec_delay_ns > 0 && (block_ns + delay_i64).abs() <= scale {
-                -delay_i64
-            } else {
-                block_ns
-            };
+            let max_lead_slack_ns = frame_dur_ns
+                .unwrap_or(25_000_000)
+                .max(25_000_000)
+                .checked_add(tolerance_ns)
+                .ok_or("audio lead tolerance overflow")?;
+            let max_allowed_ns = job_origin_ns
+                .checked_add(max_lead_slack_ns)
+                .ok_or("audio start bound overflow")?;
+            if block_ns > max_allowed_ns && !allow_gap {
+                return Err(format!(
+                    "audio track {} first packet starts too late ({} ms after job start {} ms)",
+                    self.track_number,
+                    (block_ns - job_origin_ns) / 1_000_000,
+                    job_origin_ns / 1_000_000
+                )
+                .into());
+            }
+            let expected_delayed_start = job_origin_ns - delay_i64;
+            let base_ns =
+                if self.codec_delay_ns > 0 && (block_ns - expected_delayed_start).abs() <= scale {
+                    expected_delayed_start
+                } else {
+                    block_ns
+                };
             self.base_pts_ns = Some(base_ns);
             self.samples_committed = frame_samples.unwrap_or(0);
             self.expected_next_ns = if let Some(samples) = frame_samples {
