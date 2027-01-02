@@ -34,10 +34,20 @@ impl TracerImpl for Hook {
         // The automatic threshold in 1.28.9 is ten seconds even for
         // a dynamic MPD. A flushing rate seek three seconds from live
         // would stop the player until seven more seconds arrive.
-        if element.factory().is_some_and(|f| f.name() == "dashdemux2")
-            && element.has_property_with_type("low-watermark-time", u64::static_type())
-        {
-            element.set_property("low-watermark-time", gst::ClockTime::SECOND.nseconds());
+        // Its 30-second high watermark also prefetches past the live edge
+        // during accelerated catch-up, where adaptivedemux2 treats reaching
+        // the live seek range at rate != 1 as permanent EOS.
+        if element.factory().is_some_and(|f| f.name() == "dashdemux2") {
+            let limit = gst::ClockTime::SECOND.nseconds();
+            for name in [
+                "low-watermark-time",
+                "high-watermark-time",
+                "max-buffering-time",
+            ] {
+                if element.has_property_with_type(name, u64::static_type()) {
+                    element.set_property(name, limit);
+                }
+            }
         }
     }
 }

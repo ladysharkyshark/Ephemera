@@ -164,7 +164,12 @@ async fn growing_source_dvr() {
     assert!(result.status.success(), "{report}");
     let recording = dir.path().join("kick/fixture");
     let source = recording.join("source");
-    assert_eq!(std::fs::read_dir(&source).unwrap().count(), 14 + 28);
+    let expected = if std::env::var_os("EPHEMERA_DVR_CATCH_UP").is_some() {
+        20
+    } else {
+        14 + 28
+    };
+    assert_eq!(std::fs::read_dir(&source).unwrap().count(), expected);
     for file in std::fs::read_dir(&source).unwrap() {
         assert_eq!(file.unwrap().path().extension().unwrap(), "ts");
     }
@@ -308,10 +313,24 @@ async fn live_gaps_wait_for_retries_but_release_on_timeout_or_finalization() {
         assert_eq!(tail[1].playback_us, 10 * SECOND..12 * SECOND);
         assert_eq!(tail[2].playback_us, 14 * SECOND..16 * SECOND);
         let view = refresh();
-        assert!(view.manifest(0).unwrap().contains(r#"type="static""#));
+        let first_mpd = view.manifest(0).unwrap();
+        assert!(first_mpd.contains(r#"type="static""#));
+        assert!(
+            first_mpd.contains(r#"<Period id="0" start="PT0.000000S" duration="PT8.000000S">"#)
+        );
+        let tail_mpd = view.manifest(2).unwrap();
+        assert_eq!(tail_mpd.contains(r#"type="dynamic""#), !stop);
         assert_eq!(
-            view.manifest(2).unwrap().contains(r#"type="dynamic""#),
+            tail_mpd.contains(r#"suggestedPresentationDelay="PT1.000000S""#),
             !stop
+        );
+        assert_eq!(
+            tail_mpd.contains(r#"<Period id="2" start="PT0.000000S">"#),
+            !stop
+        );
+        assert_eq!(
+            tail_mpd.contains(r#"<Period id="2" start="PT0.000000S" duration="PT2.000000S">"#),
+            stop
         );
     }
 }

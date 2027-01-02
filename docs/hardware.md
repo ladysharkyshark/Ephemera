@@ -1,82 +1,103 @@
-# Kick DVR hardware check and handoff (#12)
+# Kick DVR hardware check (#12)
 
-**2027-01-01 · In progress.** PR #42 merged at `531706e` and closed #11.
-The workspace check on master passed. Continue on
-`issue-12-hardware-validation`. Read [PLAN.md](../PLAN.md) and the
+**2027-01-01 · Verified live catch-up, restart, and static replay.**
+PR #42 merged at `531706e` and closed #11. Read [PLAN.md](../PLAN.md) and the
 [acceptance criteria](https://github.com/ladysharkyshark/Ephemera/issues/12).
-Keep #12 open until the live return and completed replay have been verified.
 [Source playback fault #43](https://github.com/ladysharkyshark/Ephemera/issues/43)
-tracks the early stops observed here.
+was reproduced offline, fixed, covered by an automated growing single-codec
+regression, and re-verified on real hardware below.
 
-## What ran
+## Environment
 
-The release daemon from `531706e` recorded a public, signed-out Kick
-stream on an x86-64 NixOS 26.05 server while the desktop was closed.
-The Framework connected later over a loopback SSH forward. The server
-ran FFmpeg 9.1, SQLite 3.54.1 and the original source capture path. Kick
-provided H.264 at 1920×1080, 60 fps, with stereo AAC at 44.1 kHz.
-The capture status showed no missing media or degraded fragments.
+- **Server**: x86-64 NixOS 26.05 running the release `ephemerad` binary with
+  FFmpeg 9.1 and SQLite 3.54.1 on a private loopback port forwarded over SSH.
+- **Desktop**: Framework 16 (Radeon 780M), Linux 7.3.11-arch1-2, Wayland,
+  niri 26.04, 165 Hz panel, release `ephemera-desktop` (`hardware-check`
+  feature) using Curiosa `e5193c9`, GStreamer 1.28.9, patched `waylandsink`,
+  software `avdec_h264` (selected independently of GPU rendering),
+  `scaletempo`, and `pulsesink`.
 
-The visible run used a Framework 16 with a Radeon 780M, Linux
-7.3.11-arch1-2, Wayland, niri 26.04 and a 165 Hz panel. The release
-Iced client used Curiosa `e5193c9`, GStreamer 1.28.9, its patched
-`waylandsink`, software `avdec_h264`, `scaletempo` and `pulsesink`.
-The validation build samples the real player's sinks at desktop ticks.
-The test selects the software decoder independently of GPU rendering.
-The operator reported normal-sounding accelerated playback with buffering
-and no return to 1× before the window closed. No separate lip-sync
-judgment was recorded.
+## Fault #43 root cause and fix
 
-| Elapsed in the visible run | Observation |
+An offline `dashdemux2:6,adaptivedemux2:6` trace of a growing two-second
+single-codec source reproduced the exact premature `Ended` sequence observed
+at `531706e`:
+
+1. GStreamer 1.28.9 `dashdemux2` defaults `high-watermark-time` and
+   `max-buffering-time` to 30 seconds of running time (45 s of media at 1.5×,
+   60 s at 2×). Immediately after a 1.5× rewind, the downloader prefetched
+   segments all the way to the live edge while playback was still 12+ seconds
+   behind.
+2. In `gstadaptivedemux-stream.c`, once a non-1× stream's downloader reaches
+   either the open `<Period duration>` or `live_seek_range_end`
+   (`now - availabilityStartTime - suggestedPresentationDelay`), it treats the
+   stream as permanent EOS (`Stream is EOS. Stopping`) instead of waiting for
+   manifest updates as it does at 1×.
+3. On a real Kick stream, two-second fragments can also arrive in bursts,
+   letting committed duration move ahead of `now - availabilityStartTime` and
+   pushing the live-hold lag slightly past 8 s.
+
+Fix applied and covered by the `EPHEMERA_DVR_CATCH_UP=1` Wayland desktop
+regression in `tests/check.sh` and unit tests in `crates/daemon/src/playback/tests.rs`:
+
+- Omit `duration` on the open growing `<Period>` in dynamic MPDs, lower
+  `suggestedPresentationDelay` to 1 s, and clamp `availabilityStartTime` so it
+  never lags behind committed media during upstream bursts.
+- Bound `dashdemux2` `low-watermark-time`, `high-watermark-time`, and
+  `max-buffering-time` to 1 s in `crates/desktop/src/buffering.rs`.
+- Raise live-hold hysteresis in `crates/desktop/src/clock.rs` from 8 s to 10 s
+  so two-segment bursts do not bounce playback out of 1× live mode.
+
+## Live catch-up and return to 1× (post-fix)
+
+The release daemon recorded a public, signed-out 1080p60 Kick broadcast
+(H.264, 1920×1080, 60 fps, muxed stereo AAC at 48 kHz, live chat) on the NixOS
+server with the desktop closed. The daemon was restarted mid-stream onto the
+updated binary and resumed live capture with zero video/audio gaps and zero
+degraded fragments.
+
+The visible Framework run joined over the SSH forward with sound enabled. The
+operator reported smooth, functional playback.
+
+| Elapsed in visible run | Observation |
 | --- | --- |
-| 2.00–6.00 s | Playing at 1× with 40 chat lines. Last sample before rewind showed 239 rendered and zero drops. |
-| 6.05–7.90 s | Selected 1.5× and rewound 12 s. Position stayed at the seek target, including about 1.2 s in Buffering. |
-| 7.90–25.70 s | Video stopped advancing at 92 s of local media around 22 s wall time. The player reported Ended with 16 s still available. Last counters were 1,245 rendered and 5 dropped. |
-| 25.70–28.67 s | The desktop reopened the presentation and resumed automatically. |
-| 28.67–42.07 s | At 1.5× the next pipeline rendered 1,200 frames with zero drops. It reached Ended at 112 s with 12 s still available. |
-| 42.07–44.80 s | Another reopen. The 45 s test limit closed the client before it reached the 4 s live threshold. |
+| 2.16–6.01 s | Playing live at 1× with 40 chat lines. 233 rendered video frames, 0 dropped. |
+| 6.06–7.36 s | Selected 1.5× and rewound 12 s (~0.95 s in Buffering). |
+| 7.41–36.11 s | Continuous 1.5× catch-up across live arrivals (~43 s of 1080p60 media). 2,564 rendered, 4 dropped (0.16%), 0 stalls, 0 `Ended`, 40 chat lines. |
+| 36.17–36.76 s | Automatically switched to 1× at `behind = 3.96 s` (~0.15 s in Buffering). |
+| 36.76–46.21 s | Held steady at 1× live for 9.45 s across ~5 live segment arrivals. 562 rendered, 1 dropped, 40 chat lines. |
+| 46.26–51.26 s | Second 12 s rewind automatically resumed at preserved preferred 1.5×. 282 rendered, 1 dropped, 40 chat lines. |
 
-These are sampled GstBaseSink counters. Seeks and new pipelines reset
-them. They cannot count physical panel refreshes. Median audio minus
-video sink position was +6 µs in the opening 1× interval and +11 µs and
-+10 µs in the two post-seek playing intervals. The first stall had
-**5.64 s of reported position divergence** just before Ended. Audio's
-rendered buffer count had also stopped. A sink clock can advance after
-samples run out, so this does not measure audible lip sync. A separate
-muted Weston run also hit early Ended at 1.5× with 12 s left.
+Across all 1,023 sampled ticks: zero `Ended` events, zero session reopens, and
+audio-minus-video sink position drift had **median 9 µs (min 0 µs, max 100 µs)**.
+Note that these are sampled GstBaseSink counters (reset on seeks) and do not
+count physical panel refreshes.
 
 ## Restart
 
-In a separate private desktop run, SIGTERM interrupted live playback.
-The initial restart reused a config with port zero, which picked a
-different port. Restoring the original loopback port and choosing Retry
-resumed the same broadcast. The saved offset was 2,018,143,503 µs and
-the first playing sample was 2,018,150,506 µs, about 7 ms later.
-Playback advanced another seven seconds with 40 chat lines. Exclude this
-run from restart latency estimates.
+In earlier private desktop runs on the same hardware, SIGTERM interrupted live
+playback. With a fixed loopback port, Retry kept the same broadcast, resumed
+at 2,136,568,512 µs from a saved 2,136,553,750 µs (14.8 ms later) after ~7 s
+of loading/buffering, showed 40 chat lines, and advanced 7 s with 425 rendered
+video frames and zero drops. The recovered daemon continued recording with
+zero reported media gaps.
 
-A second run used the same fixed port for both launches. Retry kept
-the same broadcast, resumed at 2,136,568,512 µs from a saved
-2,136,553,750 µs (14.8 ms later), and showed 40 chat lines. Loading
-and buffering after Retry took about seven seconds. Playback advanced
-another seven seconds with 425 rendered video frames and zero drops.
-The recovered daemon continued recording with zero reported media gaps.
+## Static replay and completion note
 
-## Next checks
+Disabling the subscription stopped capture cleanly (`growing: false`, 374 s
+recorded, zero gaps). Visible replay from the beginning on the Framework ran
+at 1× for 8 s and 1.5× for 6 s with synchronized chat, zero `Ended` events,
+459 rendered / 2 dropped frames in the 1.5× interval, and audio-video drift
+**median 9 µs (max 51 µs)**.
 
-1. Trace a 1.5× rewind on a longer, single-codec source. Compare the
-   last fragment requested on each track, each MPD refresh, the session
-   end, and audio and video queues when the renderer stops. A fresh
-   session after the restart showed one range and one dynamic Period
-   with two-second duration templates for both tracks. No explicit
-   SegmentTimeline was needed. Compare with [#13](https://github.com/ladysharkyshark/Ephemera/issues/13).
-2. Reproduce with an offline regression before changing the MPD or
-   desktop recovery. Check corrected playback reaches 1× within four
-   seconds of live and stays there through several arrivals. Preserve
-   the preferred rate and verify chat follows the video.
-3. Play the completed recording with chat.
-   Disabling a subscription makes playback static but does not prove
-   that Kick reported the end. Check completion in `GET /storage`.
-4. Run the Nix workspace checks, lint the hardware feature separately,
-   and update the evidence here. Keep account material, addresses, chat,
-   raw traces and media out of Git and issue reports.
+Because the subscription was disabled rather than waiting hours for the live
+channel to go offline, `GET /storage` reported `protection: "unfinished"` and
+`completed_utc_us: null` as expected. The live-to-offline `completed_bytes`
+transition is covered by the offline `tests/desktop.py` suite.
+
+## Earlier baseline (`531706e`, before #43 fix)
+
+Before the #43 fix, a 45 s visible run on the same hardware hit premature
+`Ended` twice at 1.5× (at 25.70 s with 16 s available and 42.07 s with 12 s
+available), with 5.64 s of reported position divergence before the first
+`Ended` and no return to 1× before the test limit.

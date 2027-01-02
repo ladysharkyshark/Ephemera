@@ -14,3 +14,7 @@ python3 tests/subscriptions.py "$daemon"
 EPHEMERA_TEST_DESKTOP="$(realpath "${CARGO_TARGET_DIR:-target}/debug/ephemera-desktop")" \
     PYTHONDONTWRITEBYTECODE=1 \
     cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr
+EPHEMERA_TEST_DESKTOP="$(realpath "${CARGO_TARGET_DIR:-target}/debug/ephemera-desktop")" \
+    EPHEMERA_DVR_CATCH_UP=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    cargo test --quiet --locked -p ephemerad --bin ephemerad growing_source_dvr

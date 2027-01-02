@@ -65,8 +65,8 @@ adjust it one step at a time.
 
 The player compares the video sink's media position with the end of the
 current session. At four seconds or less behind live it switches to 1×.
-It stays there until more than eight seconds behind so that new segments
-don't repeatedly change the rate. Seeking evaluates the new position
+It stays there until more than ten seconds behind so that bursts of new
+segments don't repeatedly change the rate. Seeking evaluates the new position
 immediately. Rewind outside the four-second zone to use the preferred rate
 again. The override only applies to the newest window of a growing recording.
 The player uses GStreamer's `scaletempo` filter to preserve pitch.
