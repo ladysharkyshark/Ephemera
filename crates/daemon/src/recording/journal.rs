@@ -1,3 +1,4 @@
+mod archive;
 mod chat;
 mod playback;
 mod retention;
@@ -13,12 +14,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use super::{
     AudioTrack, BroadcastId, FragmentId, Interval, Recording, Recovery, Result, Source, Timeline,
 };
+pub use archive::{
+    ArchiveCuePoint, ArchiveHeaderJournal, ArchiveHeaderPhase, ArchiveJobRecord, ArchiveSnapshot,
+    ArchiveStreamState, archive_snapshot, validate_archive_file_name,
+};
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
 pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
-pub use retention::{finish_recording, owned_sources, recording_usage};
+pub use retention::{
+    OwnedRecording, archive_files, finish_recording, owned_recording, owned_sources,
+    recording_usage,
+};
 pub use sources::{AudioFragment, SourceFragment};
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 /// One SQLite database in each recording directory. No media request URLs,
 /// credentials or personal playback state belong here.
@@ -74,6 +82,10 @@ impl Journal {
         &self.recording
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn create(directory: &Path, recording: Recording) -> Result<Self> {
         validate_label(&recording.broadcast.platform)?;
         validate_label(&recording.broadcast.id)?;
@@ -88,6 +100,7 @@ impl Journal {
         tx.execute_batch(include_str!("chat.sql"))?;
         tx.execute_batch(include_str!("playback.sql"))?;
         tx.execute_batch(include_str!("retention.sql"))?;
+        tx.execute_batch(include_str!("archive.sql"))?;
         tx.execute(
             "INSERT INTO recording (singleton, platform, broadcast_id, platform_start_utc_us,
                                     capture_start_utc_us) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -118,7 +131,10 @@ impl Journal {
             if version < 4 {
                 tx.execute_batch(include_str!("playback.sql"))?;
             }
-            tx.execute_batch(include_str!("retention.sql"))?;
+            if version < 5 {
+                tx.execute_batch(include_str!("retention.sql"))?;
+            }
+            tx.execute_batch(include_str!("archive.sql"))?;
             tx.commit()?;
         }
         Self::load(db, recording, directory)
