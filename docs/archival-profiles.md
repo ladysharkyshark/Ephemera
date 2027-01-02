@@ -365,6 +365,10 @@ only the Python standard library and FFmpeg/FFprobe. Run from the repository
 root in the pinned Nix shell:
 
 ```sh
+# Offline regression tests (cache invalidation, SVT-AV1 tiers, concurrent failure cleanup)
+nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/archival_benchmark.py --self-test
+
 # Fast offline verification (2 s 640x360@30fps synthetic corpus, 2 profiles, concurrency=2, HW probe + VMAF)
 nix develop --quiet --no-update-lock-file .#kick --command \
   python3 experiments/archival_benchmark.py --smoke --vmaf

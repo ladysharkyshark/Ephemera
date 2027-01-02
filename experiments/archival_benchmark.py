@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -32,6 +33,9 @@ from pathlib import Path
 
 BYTES_PER_DECIMAL_GB = 1_000_000_000
 DEFAULT_SOURCE_MBPS = 8.0
+SVTAV1_LP_MIN = 1
+SVTAV1_LP_MAX = 6
+CACHE_HASH_WINDOW_BYTES = 65_536
 
 
 @dataclasses.dataclass(frozen=True)
@@ -416,6 +420,108 @@ def find_system_font() -> str | None:
     return None
 
 
+def _cache_sidecar(path: Path) -> Path:
+    return path.with_name(f"{path.name}.cache.json")
+
+
+def _file_fingerprint(path: Path) -> dict[str, object]:
+    resolved = path.resolve()
+    st = resolved.stat()
+    hasher = hashlib.sha256()
+    with resolved.open("rb") as fh:
+        hasher.update(fh.read(CACHE_HASH_WINDOW_BYTES))
+        if st.st_size > CACHE_HASH_WINDOW_BYTES:
+            fh.seek(max(0, st.st_size - CACHE_HASH_WINDOW_BYTES))
+            hasher.update(fh.read(CACHE_HASH_WINDOW_BYTES))
+    return {
+        "resolved_path": str(resolved),
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ino": st.st_ino,
+        "edge_sha256": hasher.hexdigest(),
+    }
+
+
+def _cache_matches(path: Path, expected_key: dict[str, object]) -> bool:
+    sidecar = _cache_sidecar(path)
+    if not path.exists() or not sidecar.exists():
+        return False
+    try:
+        stored = json.loads(sidecar.read_text())
+    except (OSError, ValueError):
+        return False
+    return stored == expected_key
+
+
+def _write_cache_key(path: Path, key: dict[str, object]) -> None:
+    _cache_sidecar(path).write_text(json.dumps(key, sort_keys=True) + "\n")
+
+
+def resolve_worker_parallelism(
+    codec: str,
+    logical_cpus: int,
+    workers: int,
+    requested: int | None,
+) -> int | None:
+    """Resolve codec-appropriate parallelism for single or concurrent workers.
+
+    For SVT-AV1, `lp` is a discrete parallelism tier in 1..6 (not a raw CPU
+    count). Automatic partitioning (`requested == 0`) maps per-worker logical
+    CPUs onto conservative tiers 1..5, avoiding tier 6 (high-RAM 64+-core tier)
+    and invalid values above 6. For x265, `pools` takes a direct thread count.
+    """
+    if requested is None:
+        return None
+    if requested < 0:
+        raise ValueError(f"Parallelism value must be >= 0, got {requested}")
+
+    if codec == "libsvtav1":
+        if requested == 0:
+            cpus_per_worker = max(1, logical_cpus // max(1, workers))
+            if cpus_per_worker <= 2:
+                return 1
+            if cpus_per_worker <= 4:
+                return 2
+            if cpus_per_worker <= 8:
+                return 3
+            if cpus_per_worker <= 16:
+                return 4
+            return 5
+        if not (SVTAV1_LP_MIN <= requested <= SVTAV1_LP_MAX):
+            raise ValueError(
+                f"SVT-AV1 lp tier must be in {SVTAV1_LP_MIN}..{SVTAV1_LP_MAX}, got {requested}"
+            )
+        return requested
+
+    if codec == "libx265":
+        if requested == 0:
+            return max(1, logical_cpus // max(1, workers))
+        return requested
+
+    return None
+
+
+def parse_svtav1_lp(stderr: str) -> int | None:
+    m = re.search(r"Level of Parallelism:\s*(\d+)", stderr)
+    return int(m.group(1)) if m else None
+
+
+def format_parallelism_label(
+    codec: str,
+    configured: int | None,
+    observed_lp: int | None = None,
+) -> str:
+    if codec == "libsvtav1":
+        if configured is not None:
+            return f"lp={configured}"
+        if observed_lp is not None:
+            return f"lp={observed_lp}(auto)"
+        return "lp=auto"
+    if codec == "libx265":
+        return f"pools={configured}" if configured is not None else "pools=auto"
+    return "hw"
+
+
 def generate_synthetic_corpus(
     ffmpeg: str,
     out_dir: Path,
@@ -431,7 +537,7 @@ def generate_synthetic_corpus(
     clips: dict[str, Path] = {}
 
     # 1. Talking: smooth organic background + subtle motion + slight sensor grain
-    talking = out_dir / f"synthetic_talking_{height}p{fps}.mkv"
+    talking = out_dir / f"synthetic_talking_{width}x{height}p{fps}_{duration}s.mkv"
     talk_vf = (
         f"color=c=#1c2430:s={width}x{height}:r={fps}:d={duration}[bg];"
         f"testsrc2=s={width // 3}x{height // 2}:r={fps}:d={duration}[cam];"
@@ -439,7 +545,7 @@ def generate_synthetic_corpus(
         f"noise=alls=4:allf=t+u,format=yuv420p"
     )
     # 2. Gameplay: high-motion detailed pattern + moving overlay
-    gameplay = out_dir / f"synthetic_gameplay_{height}p{fps}.mkv"
+    gameplay = out_dir / f"synthetic_gameplay_{width}x{height}p{fps}_{duration}s.mkv"
     game_vf = (
         f"testsrc2=s={width}x{height}:r={fps}:d={duration}[base];"
         f"mandelbrot=s={width // 2}x{height // 2}:r={fps}:maxiter=60[mb];"
@@ -447,7 +553,7 @@ def generate_synthetic_corpus(
         f"hue=h='t*45',format=yuv420p"
     )
     # 3. Small text: dark desktop UI with dense high-contrast text (or crisp grid)
-    small_text = out_dir / f"synthetic_small_text_{height}p{fps}.mkv"
+    small_text = out_dir / f"synthetic_small_text_{width}x{height}p{fps}_{duration}s.mkv"
     if font:
         lines = [
             f"drawtext=fontfile='{font}':fontsize={max(12, height // 64)}:fontcolor=#d8dee9:"
@@ -477,7 +583,20 @@ def generate_synthetic_corpus(
         ("small_text", small_text, text_vf, "7500k"),
     ]
     for name, path, vf, br in specs:
-        if not path.exists():
+        cache_key: dict[str, object] = {
+            "kind": "synthetic",
+            "name": name,
+            "duration": duration,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "gop": gop,
+            "bitrate": br,
+            "font": font,
+            "vf": vf,
+        }
+        if not _cache_matches(path, cache_key):
+            _cache_sidecar(path).unlink(missing_ok=True)
             cmd = [
                 ffmpeg,
                 "-v",
@@ -519,6 +638,7 @@ def generate_synthetic_corpus(
                 str(path),
             ]
             subprocess.run(cmd, check=True)
+            _write_cache_key(path, cache_key)
         clips[name] = path
     return clips
 
@@ -528,10 +648,16 @@ def normalize_input_mkv(ffmpeg: str, src: Path, dst: Path) -> Path:
 
     Copies H.264 and AAC packets without re-encoding, stripping non-AV data
     streams (such as Kick timed_id3) so encode jobs and reference quality
-    metrics share exact frame indexing.
+    metrics share exact frame indexing. Validates a sidecar cache key against
+    the source file's identity so reusing --work-dir never serves stale media.
     """
-    if dst.exists():
+    cache_key: dict[str, object] = {
+        "kind": "normalized_mkv",
+        "source": _file_fingerprint(src),
+    }
+    if _cache_matches(dst, cache_key):
         return dst
+    _cache_sidecar(dst).unlink(missing_ok=True)
     cmd = [
         ffmpeg,
         "-v",
@@ -550,6 +676,7 @@ def normalize_input_mkv(ffmpeg: str, src: Path, dst: Path) -> Path:
         str(dst),
     ]
     subprocess.run(cmd, check=True)
+    _write_cache_key(dst, cache_key)
     return dst
 
 
@@ -580,7 +707,11 @@ def build_encode_cmd(
     ]
     if profile.codec == "libsvtav1":
         params = []
-        if threads is not None and threads > 0:
+        if threads is not None:
+            if not (SVTAV1_LP_MIN <= threads <= SVTAV1_LP_MAX):
+                raise ValueError(
+                    f"SVT-AV1 lp tier must be in {SVTAV1_LP_MIN}..{SVTAV1_LP_MAX}, got {threads}"
+                )
             params.append(f"lp={threads}")
         if profile.extra_params:
             params.append(profile.extra_params)
@@ -805,7 +936,7 @@ def benchmark_single(
     cmd = build_encode_cmd(
         ffmpeg, profile, src_path, out_path, float(src_info["fps"]), threads=threads
     )
-    elapsed_s, peak_rss_mib, _ = run_with_rusage(cmd)
+    elapsed_s, peak_rss_mib, encode_stderr = run_with_rusage(cmd)
     out_info = probe_media(ffprobe, out_path)
     quality = evaluate_quality(
         ffmpeg,
@@ -822,6 +953,13 @@ def benchmark_single(
     src_size = int(src_info["size_bytes"])
     out_size = int(out_info["size_bytes"])
     size_ratio = out_size / src_size if src_size > 0 else 0.0
+    observed_lp = (
+        parse_svtav1_lp(encode_stderr) if profile.codec == "libsvtav1" else None
+    )
+    effective_lp = (
+        observed_lp if observed_lp is not None else threads
+    ) if profile.codec == "libsvtav1" else None
+    parallelism = format_parallelism_label(profile.codec, threads, observed_lp)
 
     # Frame-count and audio copy sanity checks
     video_frames_match = out_info["video_frames"] == src_info["video_frames"]
@@ -838,6 +976,8 @@ def benchmark_single(
         "crf": profile.quality,
         "pix_fmt": profile.pix_fmt,
         "threads": threads,
+        "svtav1_lp_tier": effective_lp,
+        "parallelism": parallelism,
         "wall_s": round(elapsed_s, 2),
         "encode_fps": round(encode_fps, 2),
         "realtime_x": round(realtime_x, 3),
@@ -855,6 +995,112 @@ def benchmark_single(
     }
 
 
+def _terminate_and_reap(
+    remaining: dict[int, tuple[int, subprocess.Popen[bytes]]],
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate and reap all remaining child processes before cleanup."""
+    if not remaining:
+        return
+    for _i, proc in remaining.values():
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
+
+    deadline = time.monotonic() + grace_seconds
+    while remaining and time.monotonic() < deadline:
+        for pid in list(remaining):
+            try:
+                waited_pid, _status, _rusage = os.wait4(pid, os.WNOHANG)
+            except ChildProcessError:
+                remaining.pop(pid, None)
+                continue
+            if waited_pid == pid:
+                remaining.pop(pid, None)
+        if remaining:
+            time.sleep(0.02)
+
+    for _i, proc in remaining.values():
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    for pid in list(remaining):
+        with contextlib.suppress(ChildProcessError):
+            os.wait4(pid, 0)
+        remaining.pop(pid, None)
+
+
+def _run_concurrent_commands(
+    cmds: list[list[str]],
+    out_paths: list[Path],
+    grace_seconds: float = 2.0,
+    spawned_pids_out: list[int] | None = None,
+) -> tuple[float, int, list[tuple[float, float, str]]]:
+    """Launch commands concurrently, sample live RSS, and reap all workers on failure.
+
+    Returns (batch_wall_s, peak_live_rss_kib, [(finish_s, peak_rss_mib, stderr), ...]).
+    """
+    workers = len(cmds)
+    remaining: dict[int, tuple[int, subprocess.Popen[bytes]]] = {}
+    peak_live_rss_kib = 0
+    stop_sampling = threading.Event()
+    active_pids_lock = threading.Lock()
+    active_pids: set[int] = set()
+    sampler_thread: threading.Thread | None = None
+    results: list[tuple[float, float, str] | None] = [None] * workers
+
+    def sampler() -> None:
+        nonlocal peak_live_rss_kib
+        while not stop_sampling.is_set():
+            with active_pids_lock:
+                pids = list(active_pids)
+            total_kib = sum(read_proc_rss_kib(pid) for pid in pids)
+            peak_live_rss_kib = max(peak_live_rss_kib, total_kib)
+            stop_sampling.wait(0.25)
+
+    with contextlib.ExitStack() as stack:
+        err_files = [
+            stack.enter_context(tempfile.TemporaryFile(mode="w+t"))
+            for _ in range(workers)
+        ]
+        t0 = time.monotonic()
+        try:
+            for i, (cmd, ef) in enumerate(zip(cmds, err_files)):
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
+                remaining[proc.pid] = (i, proc)
+                if spawned_pids_out is not None:
+                    spawned_pids_out.append(proc.pid)
+                with active_pids_lock:
+                    active_pids.add(proc.pid)
+
+            sampler_thread = threading.Thread(target=sampler, daemon=True)
+            sampler_thread.start()
+
+            while remaining:
+                pid, status, rusage = os.wait4(-1, 0)
+                if pid not in remaining:
+                    continue
+                i, _proc = remaining.pop(pid)
+                with active_pids_lock:
+                    active_pids.discard(pid)
+                worker_elapsed = time.monotonic() - t0
+                err_files[i].seek(0)
+                stderr = err_files[i].read()
+                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                    raise RuntimeError(f"Concurrent worker {i} failed:\n{stderr}")
+                results[i] = (worker_elapsed, rusage.ru_maxrss / 1024.0, stderr)
+        finally:
+            stop_sampling.set()
+            if sampler_thread is not None:
+                sampler_thread.join(timeout=2.0)
+            _terminate_and_reap(remaining, grace_seconds=grace_seconds)
+            with active_pids_lock:
+                active_pids.clear()
+            for p in out_paths:
+                p.unlink(missing_ok=True)
+
+    batch_wall_s = time.monotonic() - t0
+    return batch_wall_s, peak_live_rss_kib, [r for r in results if r is not None]
+
+
 def benchmark_concurrent(
     ffmpeg: str,
     ffprobe: str,
@@ -865,6 +1111,7 @@ def benchmark_concurrent(
     out_dir: Path,
 ) -> dict[str, object]:
     """Run `workers` simultaneous encode jobs and measure aggregate throughput & RSS."""
+    del ffprobe  # reserved for callers passing consistent tool handles
     selected = [clip_items[i % len(clip_items)] for i in range(workers)]
     out_paths = [
         out_dir / f"conc{workers}_w{i}_{name}__{profile.name}.mkv"
@@ -882,78 +1129,50 @@ def benchmark_concurrent(
         for i, (_, src_path, info) in enumerate(selected)
     ]
 
-    procs: dict[int, tuple[int, subprocess.Popen[bytes]]] = {}
-    peak_live_rss_kib = 0
-    stop_sampling = threading.Event()
-    active_pids_lock = threading.Lock()
-    active_pids: set[int] = set()
+    batch_wall_s, peak_live_rss_kib, worker_runs = _run_concurrent_commands(
+        cmds, out_paths
+    )
+    per_worker: list[dict[str, object]] = []
+    observed_lps: list[int] = []
+    for i, (worker_elapsed, peak_rss_mib, stderr) in enumerate(worker_runs):
+        clip_name, _, src_info = selected[i]
+        dur = float(src_info["duration_s"])
+        if profile.codec == "libsvtav1":
+            obs = parse_svtav1_lp(stderr)
+            if obs is not None:
+                observed_lps.append(obs)
+        per_worker.append(
+            {
+                "worker": i,
+                "clip": clip_name,
+                "duration_s": dur,
+                "finish_s": round(worker_elapsed, 2),
+                "realtime_x": (
+                    round(dur / worker_elapsed, 3) if worker_elapsed > 0 else 0.0
+                ),
+                "peak_rss_mib": round(peak_rss_mib, 1),
+            }
+        )
 
-    def sampler() -> None:
-        nonlocal peak_live_rss_kib
-        while not stop_sampling.is_set():
-            with active_pids_lock:
-                pids = list(active_pids)
-            total_kib = sum(read_proc_rss_kib(pid) for pid in pids)
-            peak_live_rss_kib = max(peak_live_rss_kib, total_kib)
-            stop_sampling.wait(0.25)
+    observed_lp = observed_lps[0] if observed_lps else None
+    effective_lp = (
+        observed_lp if observed_lp is not None else threads_per_worker
+    ) if profile.codec == "libsvtav1" else None
+    parallelism = format_parallelism_label(
+        profile.codec, threads_per_worker, observed_lp
+    )
 
-    per_worker: list[dict[str, object] | None] = [None] * workers
-    with contextlib.ExitStack() as stack:
-        err_files = [
-            stack.enter_context(tempfile.TemporaryFile(mode="w+t"))
-            for _ in range(workers)
-        ]
-        t0 = time.monotonic()
-        for i, (cmd, ef) in enumerate(zip(cmds, err_files)):
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
-            procs[proc.pid] = (i, proc)
-            with active_pids_lock:
-                active_pids.add(proc.pid)
-
-        sampler_thread = threading.Thread(target=sampler, daemon=True)
-        sampler_thread.start()
-
-        try:
-            remaining = dict(procs)
-            while remaining:
-                pid, status, rusage = os.wait4(-1, 0)
-                if pid not in remaining:
-                    continue
-                i, _proc = remaining.pop(pid)
-                with active_pids_lock:
-                    active_pids.discard(pid)
-                worker_elapsed = time.monotonic() - t0
-                err_files[i].seek(0)
-                stderr = err_files[i].read()
-                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-                    raise RuntimeError(f"Concurrent worker {i} failed:\n{stderr}")
-                clip_name, _, src_info = selected[i]
-                dur = float(src_info["duration_s"])
-                per_worker[i] = {
-                    "worker": i,
-                    "clip": clip_name,
-                    "duration_s": dur,
-                    "finish_s": round(worker_elapsed, 2),
-                    "realtime_x": (
-                        round(dur / worker_elapsed, 3) if worker_elapsed > 0 else 0.0
-                    ),
-                    "peak_rss_mib": round(rusage.ru_maxrss / 1024.0, 1),
-                }
-        finally:
-            stop_sampling.set()
-            sampler_thread.join(timeout=2.0)
-            for p in out_paths:
-                p.unlink(missing_ok=True)
-
-    batch_wall_s = time.monotonic() - t0
     total_media_s = sum(float(w["duration_s"]) for w in per_worker)
     agg_realtime_x = total_media_s / batch_wall_s if batch_wall_s > 0 else 0.0
     sum_peak_rss_mib = sum(float(w["peak_rss_mib"]) for w in per_worker)
 
     return {
         "profile": profile.name,
+        "codec": profile.codec,
         "workers": workers,
         "threads_per_worker": threads_per_worker,
+        "svtav1_lp_tier": effective_lp,
+        "parallelism": parallelism,
         "clips": [c[0] for c in selected],
         "batch_wall_s": round(batch_wall_s, 2),
         "total_media_s": round(total_media_s, 2),
@@ -1061,15 +1280,15 @@ def format_markdown_summary(report: dict[str, object]) -> str:
         lines.append("## Concurrent runs")
         lines.append("")
         lines.append(
-            "| Profile | Workers | Thr/Worker | Batch wall | Agg RT | Per-stream RT | Sum Peak RSS | Live RSS Peak |"
+            "| Profile | Workers | Parallelism | Batch wall | Agg RT | Per-stream RT | Sum Peak RSS | Live RSS Peak |"
         )
         lines.append(
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |"
         )
         for c in report["concurrent_runs"]:
-            thr = str(c["threads_per_worker"]) if c["threads_per_worker"] else "auto"
+            par = str(c.get("parallelism") or c["threads_per_worker"] or "auto")
             lines.append(
-                f"| {c['profile']} | {c['workers']} | {thr} | {c['batch_wall_s']:.1f} s | "
+                f"| {c['profile']} | {c['workers']} | {par} | {c['batch_wall_s']:.1f} s | "
                 f"{c['aggregate_realtime_x']:.2f}x | {c['per_stream_realtime_x']:.2f}x | "
                 f"{c['sum_worker_peak_rss_mib']:.0f} MiB | {c['sampled_concurrent_rss_mib']:.0f} MiB |"
             )
@@ -1130,7 +1349,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--threads-per-worker",
         type=int,
         default=None,
-        help="Optional thread cap per worker in concurrent runs (0 = auto-divide logical CPUs)",
+        help=(
+            "Optional parallelism per worker in concurrent runs: "
+            "explicit lp tier (1..6) for SVT-AV1 or pools for x265; "
+            "0 selects codec-specific automatic partitioning (SVT-AV1 tiers 1..5, x265 logical_cpus//workers)"
+        ),
     )
     p.add_argument(
         "--probe-hw",
@@ -1168,7 +1391,184 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--json-out", help="Write full JSON report to this path")
     p.add_argument("--md-out", help="Write Markdown summary table to this path")
     p.add_argument("--list-profiles", action="store_true", help="List built-in profiles and exit")
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline regression tests for caching, SVT-AV1 parallelism tiers, and worker cleanup",
+    )
     return p.parse_args(argv)
+
+
+def _assert_pid_reaped(pid: int) -> None:
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError(f"PID {pid} was still waitable (not reaped)")
+    if Path(f"/proc/{pid}").exists():
+        raise AssertionError(f"PID {pid} still exists in /proc")
+
+
+def run_self_tests(ffmpeg: str, ffprobe: str) -> None:
+    """Offline regression suite covering work-dir caching, SVT-AV1 tiers, and failure cleanup."""
+    # 1. SVT-AV1 parallelism tier selection vs x265 pools
+    assert resolve_worker_parallelism("libsvtav1", 12, 2, 0) == 3
+    assert resolve_worker_parallelism("libsvtav1", 12, 3, 0) == 2
+    assert resolve_worker_parallelism("libsvtav1", 16, 2, 0) == 3
+    assert resolve_worker_parallelism("libsvtav1", 16, 3, 0) == 3
+    assert resolve_worker_parallelism("libsvtav1", 32, 2, 0) == 4
+    assert resolve_worker_parallelism("libsvtav1", 64, 2, 0) == 5
+    assert resolve_worker_parallelism("libsvtav1", 4, 2, 0) == 1
+    assert resolve_worker_parallelism("libsvtav1", 12, 2, 4) == 4
+    assert resolve_worker_parallelism("libsvtav1", 12, 2, None) is None
+    for bad in (7, 8, -1):
+        try:
+            resolve_worker_parallelism("libsvtav1", 16, 2, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for SVT-AV1 lp={bad}")
+    assert resolve_worker_parallelism("libx265", 12, 2, 0) == 6
+    assert resolve_worker_parallelism("libx265", 12, 3, 0) == 4
+    assert resolve_worker_parallelism("libx265", 16, 2, 0) == 8
+    assert parse_svtav1_lp("Svt[info]: Level of Parallelism: 5\n") == 5
+    assert format_parallelism_label("libsvtav1", None, 5) == "lp=5(auto)"
+    assert format_parallelism_label("libsvtav1", 3, 3) == "lp=3"
+    assert format_parallelism_label("libx265", 6) == "pools=6"
+    svt_cmd = build_encode_cmd(
+        ffmpeg, DEFAULT_PROFILES["svtav1-p8-crf46"], Path("in.mkv"), Path("out.mkv"), 60.0, threads=3
+    )
+    assert "-svtav1-params" in svt_cmd and "lp=3" in svt_cmd[svt_cmd.index("-svtav1-params") + 1]
+    x265_cmd = build_encode_cmd(
+        ffmpeg, DEFAULT_PROFILES["x265-veryfast-crf28"], Path("in.mkv"), Path("out.mkv"), 60.0, threads=6
+    )
+    assert "pools=6" in x265_cmd[x265_cmd.index("-x265-params") + 1]
+    print("self-test parallelism-tiers: PASS")
+
+    with tempfile.TemporaryDirectory(prefix="ephemera-archival-selftest-") as tmp:
+        root = Path(tmp)
+
+        # 2. Stale cache prevention for both normalized inputs and synthetic corpus
+        src_a = root / "src_a.mkv"
+        src_b = root / "src_b.mkv"
+        for dur, dst in ((1, src_a), (2, src_b)):
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"testsrc2=s=160x90:r=15:d={dur}",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"sine=f=440:r=48000:d={dur}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    str(dst),
+                ],
+                check=True,
+            )
+
+        norm_dst = root / "normalized" / "gameplay.mkv"
+        norm_dst.parent.mkdir(parents=True, exist_ok=True)
+        normalize_input_mkv(ffmpeg, src_a, norm_dst)
+        info_a = probe_media(ffprobe, norm_dst)
+        assert 0.8 <= float(info_a["duration_s"]) <= 1.3, info_a
+        mtime_first = norm_dst.stat().st_mtime_ns
+        # Identical source reuses cache
+        normalize_input_mkv(ffmpeg, src_a, norm_dst)
+        assert norm_dst.stat().st_mtime_ns == mtime_first
+        # Changing source path under the same clip name must regenerate, not serve stale cache
+        normalize_input_mkv(ffmpeg, src_b, norm_dst)
+        info_b = probe_media(ffprobe, norm_dst)
+        assert 1.8 <= float(info_b["duration_s"]) <= 2.3, info_b
+        # Overwriting src_a in place with src_b bytes must also invalidate cache
+        normalize_input_mkv(ffmpeg, src_a, norm_dst)
+        assert float(probe_media(ffprobe, norm_dst)["duration_s"]) <= 1.3
+        shutil.copyfile(src_b, src_a)
+        normalize_input_mkv(ffmpeg, src_a, norm_dst)
+        assert float(probe_media(ffprobe, norm_dst)["duration_s"]) >= 1.8
+
+        syn_dir = root / "synthetic"
+        clips_1 = generate_synthetic_corpus(
+            ffmpeg, syn_dir, duration=1, width=160, height=90, fps=15
+        )
+        t_mtime = clips_1["talking"].stat().st_mtime_ns
+        clips_1_repeat = generate_synthetic_corpus(
+            ffmpeg, syn_dir, duration=1, width=160, height=90, fps=15
+        )
+        assert clips_1_repeat["talking"].stat().st_mtime_ns == t_mtime
+        # Changing duration (or width) with same height/fps must produce fresh media
+        clips_2 = generate_synthetic_corpus(
+            ffmpeg, syn_dir, duration=2, width=160, height=90, fps=15
+        )
+        syn_dur = float(probe_media(ffprobe, clips_2["talking"])["duration_s"])
+        assert 1.8 <= syn_dur <= 2.3, syn_dur
+        print("self-test workdir-cache-invalidation: PASS")
+
+        # 3a. Mid-run failure terminates (and escalates to SIGKILL if needed) & reaps
+        # surviving worker before removing outputs
+        out0 = root / "out0.mkv"
+        out1 = root / "out1.mkv"
+        out0.write_bytes(b"partial0")
+        out1.write_bytes(b"partial1")
+        sleeper_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+        fail_code = "import sys, time; time.sleep(0.15); sys.exit(2)"
+        spawned_mid: list[int] = []
+        t0 = time.monotonic()
+        try:
+            _run_concurrent_commands(
+                [[sys.executable, "-c", fail_code], [sys.executable, "-c", sleeper_code]],
+                [out0, out1],
+                grace_seconds=0.15,
+                spawned_pids_out=spawned_mid,
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Expected RuntimeError when worker 0 fails")
+        assert time.monotonic() - t0 < 5.0
+        assert len(spawned_mid) == 2
+        for pid in spawned_mid:
+            _assert_pid_reaped(pid)
+        assert not out0.exists() and not out1.exists()
+        print("self-test concurrent-midrun-cleanup: PASS")
+
+        # 3b. Partial startup failure terminates & reaps already-launched workers
+        out2 = root / "out2.mkv"
+        out3 = root / "out3.mkv"
+        out2.write_bytes(b"partial2")
+        spawned_partial: list[int] = []
+        t0 = time.monotonic()
+        try:
+            _run_concurrent_commands(
+                [
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    ["/nonexistent/ephemera-missing-encoder-binary"],
+                ],
+                [out2, out3],
+                grace_seconds=0.5,
+                spawned_pids_out=spawned_partial,
+            )
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected OSError on missing binary launch")
+        assert time.monotonic() - t0 < 5.0
+        assert len(spawned_partial) == 1
+        _assert_pid_reaped(spawned_partial[0])
+        assert not out2.exists() and not out3.exists()
+        print("self-test concurrent-partial-startup-cleanup: PASS")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1180,6 +1580,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ffmpeg = detect_tool(args.ffmpeg, "ffmpeg")
     ffprobe = detect_tool(args.ffprobe, "ffprobe")
+
+    if args.self_test:
+        run_self_tests(ffmpeg, ffprobe)
+        return 0
     caps = ffmpeg_capabilities(ffmpeg)
     has_xpsnr = bool(caps["filters"]["xpsnr"]) and args.xpsnr
     has_vmaf = bool(caps["filters"]["libvmaf"])
@@ -1284,10 +1688,14 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
+        logical_cpus = int(report["host"]["logical_cpus"])
         if not args.concurrency_only:
             for clip_name, clip_path, clip_info in clip_items:
                 for pname in profile_names:
                     prof = DEFAULT_PROFILES[pname]
+                    single_par = resolve_worker_parallelism(
+                        prof.codec, logical_cpus, 1, args.threads
+                    )
                     res = benchmark_single(
                         ffmpeg,
                         ffprobe,
@@ -1296,7 +1704,7 @@ def main(argv: list[str] | None = None) -> int:
                         clip_path,
                         clip_info,
                         out_dir,
-                        threads=args.threads,
+                        threads=single_par,
                         has_xpsnr=has_xpsnr,
                         run_vmaf=run_vmaf,
                         vmaf_subsample=args.vmaf_subsample,
@@ -1304,7 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     report["single_runs"].append(res)
                     print(
-                        f"[single] {clip_name:18s} {pname:24s} "
+                        f"[single] {clip_name:18s} {pname:24s} {res['parallelism']:10s} "
                         f"{res['encode_fps']:6.1f} fps ({res['realtime_x']:4.2f}x) "
                         f"{res['video_kbps']:6.0f} kbps ({res['gb_per_hour']:4.2f} GB/h) "
                         f"RSS={res['peak_rss_mib']:5.0f} MiB SSIM={res['ssim_all']} "
@@ -1312,13 +1720,12 @@ def main(argv: list[str] | None = None) -> int:
                         flush=True,
                     )
 
-        logical_cpus = int(report["host"]["logical_cpus"])
         for pname in conc_profile_names:
             prof = DEFAULT_PROFILES[pname]
             for workers in conc_counts:
-                tpw = args.threads_per_worker
-                if tpw == 0:
-                    tpw = max(1, logical_cpus // workers)
+                tpw = resolve_worker_parallelism(
+                    prof.codec, logical_cpus, workers, args.threads_per_worker
+                )
                 cres = benchmark_concurrent(
                     ffmpeg,
                     ffprobe,
@@ -1330,7 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 report["concurrent_runs"].append(cres)
                 print(
-                    f"[conc={workers}] {pname:24s} thr={tpw or 'auto':>4} "
+                    f"[conc={workers}] {pname:24s} {cres['parallelism']:>11s} "
                     f"agg={cres['aggregate_realtime_x']:4.2f}x "
                     f"per_stream={cres['per_stream_realtime_x']:4.2f}x "
                     f"sum_RSS={cres['sum_worker_peak_rss_mib']:6.0f} MiB "
@@ -1345,6 +1752,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     proj["profile"] = pname
                     proj["threads_per_worker"] = tpw
+                    proj["parallelism"] = cres["parallelism"]
                     report["backlog_projections"].append(proj)
 
         md = format_markdown_summary(report)

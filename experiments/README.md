@@ -251,6 +251,8 @@ Run the offline smoke verification and linter in the pinned Kick shell:
 
 ```sh
 nix develop --quiet --no-update-lock-file .#kick --command \
+  python3 experiments/archival_benchmark.py --self-test
+nix develop --quiet --no-update-lock-file .#kick --command \
   python3 experiments/archival_benchmark.py --smoke --vmaf
 nix develop --quiet --no-update-lock-file .#kick --command \
   ruff check experiments/archival_benchmark.py
