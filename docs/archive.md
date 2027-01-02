@@ -51,8 +51,10 @@ Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
    files are rejected without truncation, while our own pre-checkpoint
    files recover cleanly on restart.
 2. `stage_job_from_reader` allows at most one active staged job per writer,
-   validates tracks, full interior and boundary coverage for constant- and
-   variable-rate video (main and companion) and every declared audio track
+   refuses appends if an unrecovered finalization state exists in
+   `archive_header_journal`, validates tracks, full independent starts and
+   interior/boundary coverage for every declared video track (main and
+   companion, constant- and variable-rate) and every declared audio track
    (rejecting missing interior intervals as well as cut gaps), appends
    Clusters while holding armed companion rollback guards and exclusive
    locks, calls `sync_all()` on every written media file, and syncs the
@@ -67,12 +69,16 @@ Writes follow the crash-safe order from [PLAN.md](../PLAN.md):
    `archive_intents`, and inserts `archive_jobs` and `archive_cues` in
    `journal.sqlite3` (`user_version = 6`, `synchronous = FULL`), disarming
    companion rollback guards only after SQLite commits.
-5. On any validation failure, non-zero FFmpeg exit, or restart after an
-   interrupted write or interrupted `HeaderPatching` finalization,
-   `ArchiveWriter` acquires the exclusive stream lock before recovery,
-   preserves the original `reserved_bytes`, restores the growing Segment
-   header and front region if header patching was interrupted, and
-   truncates only the uncommitted tail back to `committed_bytes`. Source
+5. `finalize` pre-validates all tail and front-header elements before
+   writing to disk, truncates any stale bytes beyond `final_bytes` before
+   syncing, and rolls back to the growing checkpoint (`Idle` header
+   journal) if an I/O error occurs. On restart after a crash or interrupted
+   `HeaderPatching`, `ArchiveWriter` acquires the exclusive stream lock,
+   revalidates ownership, intent, and checkpoint under the lock before any
+   truncation, preserves the original `reserved_bytes`, restores the
+   growing header if needed, and truncates only the uncommitted tail.
+   Recording retirement coordinates with the writer's lifetime MKV lock
+   and skips recordings while any archive writer owns them. Source
    originals are never modified or deleted on failure.
 
 ## Track validation, late tracks, and continuity

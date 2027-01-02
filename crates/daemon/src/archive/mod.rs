@@ -15,6 +15,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -368,7 +369,35 @@ fn open_or_create_intent_file(
                     }
                     let raw = OpenOptions::new().read(true).write(true).open(path)?;
                     let mut file = LockedFile::lock(raw, stream)?;
-                    if file.metadata()?.len() > 0 {
+                    let fmeta = file.metadata()?;
+                    let current = path.symlink_metadata()?;
+                    if !current.is_file()
+                        || (current.dev(), current.ino()) != (fmeta.dev(), fmeta.ino())
+                    {
+                        return Err(format!(
+                            "archive file '{file_name}' changed before lock was acquired"
+                        )
+                        .into());
+                    }
+                    // Revalidate ownership, intent, and checkpoint UNDER the held lock
+                    // before making any destructive change (such as truncating to 0).
+                    if journal.archive_stream(stream)?.is_some()
+                        || journal.archive_stream_by_file(file_name)?.is_some()
+                    {
+                        return Err(format!(
+                            "archive file '{file_name}' already has a committed checkpoint"
+                        )
+                        .into());
+                    }
+                    if journal.archive_intent(stream)?.as_deref() != Some(file_name)
+                        || journal.archive_intent_by_file(file_name)?.as_deref() != Some(stream)
+                    {
+                        return Err(format!(
+                            "archive intent for '{file_name}' changed before lock was acquired"
+                        )
+                        .into());
+                    }
+                    if fmeta.len() > 0 {
                         file.set_len(0)?;
                         file.sync_all()?;
                     }
@@ -410,33 +439,54 @@ fn open_or_create_intent_file(
 }
 
 /// Open an existing journal-committed archive stream without creating it,
-/// acquire an exclusive OS lock BEFORE touching or recovering bytes, recover
-/// any interrupted header mutation recorded in `archive_header_journal`,
-/// truncate only uncommitted tail bytes, and verify the committed `Tracks` header.
+/// acquire an exclusive OS lock BEFORE touching or recovering bytes, revalidate
+/// ownership and the latest checkpoint UNDER the lock, recover any interrupted
+/// header mutation recorded in `archive_header_journal`, truncate only
+/// uncommitted tail bytes, and verify the committed `Tracks` header.
 fn open_and_verify_existing_stream(
     journal: &mut Journal,
     stream: &str,
     path: &Path,
-    state: &ArchiveStreamState,
-) -> Result<LockedFile> {
-    if state.reserved_bytes < 512 || state.tracks_offset < state.reserved_bytes {
-        return Err("invalid archive reservation metadata in journal".into());
-    }
+    expected: &ArchiveStreamState,
+) -> Result<(LockedFile, ArchiveStreamState)> {
     let meta = path
         .symlink_metadata()
-        .map_err(|_| format!("committed archive file '{}' is missing", state.file_name))?;
+        .map_err(|_| format!("committed archive file '{}' is missing", expected.file_name))?;
     if !meta.is_file() {
         return Err(format!(
             "committed archive path '{}' is not a regular file",
-            state.file_name
+            expected.file_name
         )
         .into());
     }
     let raw = OpenOptions::new().read(true).write(true).open(path)?;
     // Acquire exclusive ownership BEFORE any recovery, truncation, or inspection.
     let mut file = LockedFile::lock(raw, stream)?;
+    let fmeta = file.metadata()?;
+    let current = path.symlink_metadata()?;
+    if !current.is_file() || (current.dev(), current.ino()) != (fmeta.dev(), fmeta.ino()) {
+        return Err(format!(
+            "committed archive file '{}' changed before lock was acquired",
+            expected.file_name
+        )
+        .into());
+    }
 
-    let actual_len = file.metadata()?.len();
+    // Revalidate ownership and reload the authoritative checkpoint UNDER the lock
+    // so a concurrent commit before lock acquisition can never be truncated.
+    let state = journal
+        .archive_stream(stream)?
+        .ok_or("archive stream disappeared before lock was acquired")?;
+    if state.file_name != expected.file_name
+        || journal.archive_stream_by_file(&state.file_name)?.as_deref() != Some(stream)
+    {
+        return Err("archive stream file ownership changed before lock was acquired".into());
+    }
+    if state.reserved_bytes < 512 || state.tracks_offset < state.reserved_bytes {
+        return Err("invalid archive reservation metadata in journal".into());
+    }
+
+    let actual_len = fmeta.len();
     if actual_len < state.committed_bytes {
         return Err(format!(
             "archive file '{}' shorter than committed checkpoint ({actual_len} < {})",
@@ -465,7 +515,7 @@ fn open_and_verify_existing_stream(
                         file.set_len(state.committed_bytes)?;
                     }
                     if hj.phase == ArchiveHeaderPhase::HeaderPatching {
-                        restore_growing_header(&mut file, state)?;
+                        restore_growing_header(&mut file, &state)?;
                     }
                     file.sync_all()?;
                     journal.set_archive_header_journal(
@@ -500,7 +550,7 @@ fn open_and_verify_existing_stream(
         return Err("committed Tracks payload does not match journal".into());
     }
     file.seek(SeekFrom::Start(state.committed_bytes))?;
-    Ok(file)
+    Ok((file, state))
 }
 
 /// Restore the unknown-size Segment header and preliminary growing front region
@@ -563,10 +613,11 @@ impl ArchiveWriter {
                     if state.file_name != file_name {
                         return Err("archive stream file name mismatch".into());
                     }
-                    // Preserve the original header reservation from the committed checkpoint
+                    let (file, state) =
+                        open_and_verify_existing_stream(journal, stream, &path, &state)?;
+                    // Preserve the original header reservation from the revalidated checkpoint
                     // so reopening with a larger config cannot overwrite Tracks or Clusters.
                     config.reserved_bytes = state.reserved_bytes;
-                    let file = open_and_verify_existing_stream(journal, stream, &path, &state)?;
                     let layout: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
                     let audio_state: BTreeMap<u64, AudioTrackContinuity> =
                         serde_json::from_str(&state.audio_state_json)?;
@@ -695,6 +746,16 @@ impl ArchiveWriter {
         if self.state.as_ref().is_some_and(|s| s.finalized) {
             return Err(Box::new(ArchiveError::AlreadyFinalized));
         }
+        if self.state.is_some()
+            && let Some(hj) = journal.archive_header_journal(&self.stream)?
+            && hj.phase != ArchiveHeaderPhase::Idle
+        {
+            return Err(format!(
+                "archive stream '{}' has an unrecovered finalization state ({:?})",
+                self.stream, hj.phase
+            )
+            .into());
+        }
         if job.source_span_us.start < 0 || job.source_span_us.is_empty() {
             return Err(Box::new(ArchiveError::NonContiguousJob(
                 "invalid empty or negative source span".into(),
@@ -756,8 +817,7 @@ impl ArchiveWriter {
         let mut dropped_duplicate_audio = 0u64;
 
         let mut local_origin_ticks: Option<i64> = None;
-        let mut first_video_checked = false;
-        let mut video_frames: Vec<(i64, Option<i64>)> = Vec::new();
+        let mut video_states: HashMap<u64, BaseVideoState> = HashMap::new();
         let mut job_byte_start: Option<u64> = None;
         let mut cluster_count = 0u64;
         let mut job_cues: Vec<ArchiveCuePoint> = Vec::new();
@@ -859,8 +919,8 @@ impl ArchiveWriter {
 
                     let primary_video_track = locked_layout.primary_video().map(|t| t.track_number);
 
-                    // Determine job's local origin from the first video block (or first block
-                    // for an audio-only stream) and verify independent keyframe start.
+                    // Determine job's local origin from the first primary video block (or first
+                    // block for an audio-only stream) and verify its independent keyframe start.
                     if local_origin_ticks.is_none() {
                         if let Some(vtrack) = primary_video_track {
                             let first_video = parsed_blocks
@@ -877,7 +937,6 @@ impl ArchiveWriter {
                                 )));
                             }
                             local_origin_ticks = Some(first_video.local_pts_ticks);
-                            first_video_checked = true;
                         } else {
                             let first_block = parsed_blocks.first().ok_or_else(|| {
                                 ArchiveError::NotIndependentStart("empty first cluster".into())
@@ -1009,21 +1068,31 @@ impl ArchiveWriter {
 
                         let output_pts = match track.track_type {
                             TrackType::Video => {
-                                // Enforce closed-GOP independent start: no B-frame may present
-                                // earlier than the job's leading keyframe.
-                                if block.local_pts_ticks < local_origin {
+                                // Enforce independent keyframe start and closed-GOP ordering for
+                                // EVERY declared video track in the archive layout.
+                                let vstate = video_states.entry(track.track_number).or_default();
+                                if vstate.local_origin.is_none() {
+                                    if !block.is_keyframe {
+                                        return Err(Box::new(ArchiveError::NotIndependentStart(
+                                            format!(
+                                                "first video frame of track {} is not a keyframe",
+                                                track.track_number
+                                            ),
+                                        )));
+                                    }
+                                    vstate.local_origin = Some(block.local_pts_ticks);
+                                }
+                                let track_origin = vstate.local_origin.unwrap();
+                                if block.local_pts_ticks < track_origin {
                                     return Err(Box::new(ArchiveError::NotIndependentStart(
                                         format!(
-                                            "video frame PTS {} precedes job keyframe PTS {} (open GOP)",
-                                            block.local_pts_ticks, local_origin
+                                            "video track {} frame PTS {} precedes keyframe PTS {} (open GOP)",
+                                            track.track_number, block.local_pts_ticks, track_origin
                                         ),
                                     )));
                                 }
-                                if Some(track.track_number) == primary_video_track {
-                                    let dur =
-                                        block.block_duration.map(i64::try_from).transpose()?;
-                                    video_frames.push((archive_pts, dur));
-                                }
+                                let dur = block.block_duration.map(i64::try_from).transpose()?;
+                                vstate.frames.push((archive_pts, dur));
                                 archive_pts
                             }
                             TrackType::Audio => {
@@ -1147,11 +1216,6 @@ impl ArchiveWriter {
         let Some(final_layout) = base_tracks_layout else {
             return Err("input stream missing Tracks element".into());
         };
-        if final_layout.primary_video().is_some() && !first_video_checked {
-            return Err(Box::new(ArchiveError::NotIndependentStart(
-                "job contained no video frames".into(),
-            )));
-        }
         let byte_start = job_byte_start.ok_or("job produced no committed clusters")?;
         let byte_end = self.file.stream_position()?;
         if byte_end <= byte_start || cluster_count == 0 {
@@ -1163,12 +1227,29 @@ impl ArchiveWriter {
         let archive_origin_ticks =
             round_div_i128(archive_origin_ns, i128::from(timestamp_scale_ns));
 
-        // Verify full interior and boundary media coverage before syncing/committing.
-        if let Some(video_track) = final_layout.primary_video() {
+        // Verify independent start and full interior/boundary coverage for EVERY
+        // declared video track in the archive layout before syncing/committing.
+        for video_track in final_layout
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Video)
+        {
+            let Some(vstate) = video_states.get(&video_track.track_number) else {
+                return Err(Box::new(ArchiveError::NotIndependentStart(format!(
+                    "video track {} produced no frames in job",
+                    video_track.track_number
+                ))));
+            };
+            if vstate.local_origin.is_none() {
+                return Err(Box::new(ArchiveError::NotIndependentStart(format!(
+                    "video track {} produced no frames in job",
+                    video_track.track_number
+                ))));
+            }
             validate_video_coverage(
                 video_track,
                 archive_origin_ticks,
-                &video_frames,
+                &vstate.frames,
                 job_duration_ns,
                 timestamp_scale_ns,
             )?;
@@ -1512,51 +1593,41 @@ impl ArchiveWriter {
         let jobs = journal.archive_jobs(&self.stream)?;
 
         let tail_start = state.committed_bytes;
-        self.file.seek(SeekFrom::Start(tail_start))?;
 
+        // Pre-encode and validate ALL tail elements AND the front header patch
+        // in memory BEFORE touching disk or archive_header_journal so invalid
+        // options (such as an oversized title) fail cleanly with zero I/O.
         let mut seek_entries: Vec<(u32, u64)> = Vec::new();
-        let mut tail_bytes_written = 0u64;
+        let mut tail_payload = Vec::new();
 
-        // 1. Append Cues at tail with fixed 8-byte CueClusterPosition (tagpatch compatible).
-        let cues_rel = tail_start - state.segment_data_offset;
+        // 1. Cues at tail with fixed 8-byte CueClusterPosition (tagpatch compatible).
         let cues_elem = encode_cues(&cues)?;
         if !cues_elem.is_empty() {
-            self.file.write_all(&cues_elem)?;
-            tail_bytes_written += cues_elem.len() as u64;
+            let cues_rel = tail_start - state.segment_data_offset;
+            tail_payload.extend_from_slice(&cues_elem);
             seek_entries.push((id::CUES, cues_rel));
         }
 
-        // 2. Append Attachments at tail (before Tags so later tag edits remain strictly in-place).
+        // 2. Attachments at tail (before Tags so later tag edits remain strictly in-place).
         if !options.attachments.is_empty() {
-            let att_pos = self.file.stream_position()? - state.segment_data_offset;
+            let att_pos = (tail_start + tail_payload.len() as u64) - state.segment_data_offset;
             let att_elem = encode_attachments(&options.attachments)?;
-            self.file.write_all(&att_elem)?;
-            tail_bytes_written += att_elem.len() as u64;
+            tail_payload.extend_from_slice(&att_elem);
             seek_entries.push((id::ATTACHMENTS, att_pos));
         }
 
-        // 3. Append global Tags at the very end of the Segment.
+        // 3. Global Tags at the very end of the Segment.
         if !options.tags.is_empty() {
-            let tags_pos = self.file.stream_position()? - state.segment_data_offset;
+            let tags_pos = (tail_start + tail_payload.len() as u64) - state.segment_data_offset;
             let tags_elem = encode_global_tags(&options.tags)?;
-            self.file.write_all(&tags_elem)?;
-            tail_bytes_written += tags_elem.len() as u64;
+            tail_payload.extend_from_slice(&tags_elem);
             seek_entries.push((id::TAGS, tags_pos));
         }
 
-        let final_bytes = self.file.stream_position()?;
-        self.file.sync_all()?;
-
-        // Journal tail completion before touching front header bytes.
-        journal.set_archive_header_journal(
-            &ArchiveHeaderJournal {
-                stream: self.stream.clone(),
-                phase: ArchiveHeaderPhase::TailAppended,
-                tail_offset: tail_start,
-                final_bytes,
-            },
-            false,
-        )?;
+        let tail_bytes_written = tail_payload.len() as u64;
+        let final_bytes = tail_start
+            .checked_add(tail_bytes_written)
+            .ok_or("finalized archive size overflow")?;
 
         // Compute duration in TimestampScale ticks from committed archive duration.
         let duration_ticks = if self.committed_archive_ns > 0 {
@@ -1595,17 +1666,6 @@ impl ArchiveWriter {
             return Err("front header patch size mismatch".into());
         }
 
-        // Journal header-patching phase before overwriting Segment size + front region.
-        journal.set_archive_header_journal(
-            &ArchiveHeaderJournal {
-                stream: self.stream.clone(),
-                phase: ArchiveHeaderPhase::HeaderPatching,
-                tail_offset: tail_start,
-                final_bytes,
-            },
-            false,
-        )?;
-
         let segment_payload_len = final_bytes
             .checked_sub(state.segment_data_offset)
             .ok_or("invalid Segment payload length")?;
@@ -1615,24 +1675,83 @@ impl ArchiveWriter {
             .checked_sub(UNKNOWN_SEGMENT_HEADER.len() as u64)
             .ok_or("invalid Segment header start")?;
 
-        self.file.seek(SeekFrom::Start(seg_start))?;
-        self.file.write_all(&seg_header)?;
-        self.file.write_all(&front_patch)?;
-        self.file.sync_all()?;
+        // Execute disk & header-journal mutations; recover back to the growing
+        // checkpoint on any error so failed finalizations never leave stale tail
+        // bytes or a pending header journal blocking future appends.
+        let mut header_patching_started = false;
+        let io_result: Result<()> = (|| {
+            if self.file.metadata()?.len() > tail_start {
+                self.file.set_len(tail_start)?;
+            }
+            self.file.seek(SeekFrom::Start(tail_start))?;
+            if !tail_payload.is_empty() {
+                self.file.write_all(&tail_payload)?;
+            }
+            if self.file.metadata()?.len() != final_bytes {
+                self.file.set_len(final_bytes)?;
+            }
+            self.file.sync_all()?;
+
+            journal.set_archive_header_journal(
+                &ArchiveHeaderJournal {
+                    stream: self.stream.clone(),
+                    phase: ArchiveHeaderPhase::TailAppended,
+                    tail_offset: tail_start,
+                    final_bytes,
+                },
+                false,
+            )?;
+
+            header_patching_started = true;
+            journal.set_archive_header_journal(
+                &ArchiveHeaderJournal {
+                    stream: self.stream.clone(),
+                    phase: ArchiveHeaderPhase::HeaderPatching,
+                    tail_offset: tail_start,
+                    final_bytes,
+                },
+                false,
+            )?;
+
+            self.file.seek(SeekFrom::Start(seg_start))?;
+            self.file.write_all(&seg_header)?;
+            self.file.write_all(&front_patch)?;
+            self.file.sync_all()?;
+
+            journal.set_archive_header_journal(
+                &ArchiveHeaderJournal {
+                    stream: self.stream.clone(),
+                    phase: ArchiveHeaderPhase::Finalized,
+                    tail_offset: tail_start,
+                    final_bytes,
+                },
+                true,
+            )?;
+            Ok(())
+        })();
+
+        if let Err(err) = io_result {
+            if header_patching_started {
+                let _ = restore_growing_header(&mut self.file, &state);
+            }
+            let _ = self.file.set_len(tail_start);
+            let _ = self.file.seek(SeekFrom::Start(tail_start));
+            let _ = self.file.sync_all();
+            let _ = journal.set_archive_header_journal(
+                &ArchiveHeaderJournal {
+                    stream: self.stream.clone(),
+                    phase: ArchiveHeaderPhase::Idle,
+                    tail_offset: tail_start,
+                    final_bytes: tail_start,
+                },
+                false,
+            );
+            return Err(err);
+        }
 
         let header_bytes_written = seg_header.len() as u64 + front_patch.len() as u64;
         self.stats.header_bytes_written += header_bytes_written;
         self.stats.tail_bytes_written += tail_bytes_written;
-
-        journal.set_archive_header_journal(
-            &ArchiveHeaderJournal {
-                stream: self.stream.clone(),
-                phase: ArchiveHeaderPhase::Finalized,
-                tail_offset: tail_start,
-                final_bytes,
-            },
-            true,
-        )?;
 
         let mut updated = state;
         updated.finalized = true;
@@ -1649,6 +1768,12 @@ impl ArchiveWriter {
             tracks_offset: self.state.as_ref().unwrap().tracks_offset,
         })
     }
+}
+
+#[derive(Default)]
+struct BaseVideoState {
+    local_origin: Option<i64>,
+    frames: Vec<(i64, Option<i64>)>,
 }
 
 /// Validate video coverage across the entire requested span in presentation
@@ -2036,11 +2161,13 @@ fn prepare_companions(
 
         let staging = match existing {
             Some(state) => {
-                if state.finalized {
-                    return Err(Box::new(ArchiveError::AlreadyFinalized));
-                }
                 if state.file_name != file_name {
                     return Err("companion stream file name mismatch".into());
+                }
+                let (file, state) =
+                    open_and_verify_existing_stream(journal, &stream, &path, &state)?;
+                if state.finalized {
+                    return Err(Box::new(ArchiveError::AlreadyFinalized));
                 }
                 let locked: TrackLayout = serde_json::from_str(&state.track_layout_json)?;
                 if compare_tracks(&locked, &comp_layout) != TrackMatch::Exact {
@@ -2049,7 +2176,6 @@ fn prepare_companions(
                         track.track_number
                     ))));
                 }
-                let file = open_and_verify_existing_stream(journal, &stream, &path, &state)?;
                 let audio_state: BTreeMap<u64, AudioTrackContinuity> =
                     serde_json::from_str(&state.audio_state_json)?;
                 let audio_at_cut = audio_state.keys().map(|&k| (k, true)).collect();
@@ -2146,4 +2272,132 @@ fn prepare_companions(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{BroadcastId, Recording};
+    use std::io::Cursor;
+    use tempfile::tempdir;
+
+    fn sample_recording() -> Recording {
+        Recording {
+            broadcast: BroadcastId {
+                platform: "kick".into(),
+                id: "unit-lock-reval".into(),
+            },
+            platform_start_utc_us: 1_800_000_000_000_000,
+            capture_start_utc_us: 1_800_000_000_000_000,
+        }
+    }
+
+    fn minimal_mkv_bytes() -> Result<Vec<u8>> {
+        let mut vinfo = uint_element(id::PIXEL_WIDTH, 160)?;
+        vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96)?);
+        let mut entry = uint_element(id::TRACK_NUMBER, 1)?;
+        entry.extend(uint_element(id::TRACK_UID, 1)?);
+        entry.extend(uint_element(id::TRACK_TYPE, 1)?);
+        entry.extend(element_bytes(id::CODEC_ID, b"V_AV1")?);
+        entry.extend(uint_element(id::DEFAULT_DURATION, 40_000_000)?);
+        entry.extend(element_bytes(id::VIDEO, &vinfo)?);
+        let tracks = element_bytes(id::TRACK_ENTRY, &entry)?;
+
+        let ebml_body = element_bytes(id::DOC_TYPE, b"matroska")?;
+        let mut out = element_bytes(id::EBML, &ebml_body)?;
+        out.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+        out.extend(encode_info(1_000_000, None, None, None)?);
+        out.extend(element_bytes(id::TRACKS, &tracks)?);
+        let mut cbody = uint_element(id::TIMESTAMP, 0)?;
+        for (rel, flags) in [(0i16, 0x80u8), (40i16, 0x00u8)] {
+            let mut b = Vec::new();
+            ebml::push_vint(&mut b, 1)?;
+            b.extend_from_slice(&rel.to_be_bytes());
+            b.push(flags);
+            b.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+            cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b)?);
+        }
+        out.extend(element_bytes(id::CLUSTER, &cbody)?);
+        Ok(out)
+    }
+
+    #[test]
+    fn stale_checkpoint_revalidates_under_lock_without_truncating_new_commits() -> Result<()> {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), sample_recording())?;
+        let mkv = minimal_mkv_bytes()?;
+
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(mkv.clone()),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let stale_state_0 = journal.archive_stream("main")?.unwrap();
+
+        // A second job commits before another opener acquires the lock.
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(mkv),
+            &JobSpec {
+                source_span_us: 80_000..160_000,
+                source_fragments: vec!["seg-1".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let committed_1 = writer.committed_bytes();
+        let path = writer.path().to_path_buf();
+        assert!(committed_1 > stale_state_0.committed_bytes);
+        drop(writer);
+
+        // Passing the stale pre-lock checkpoint must NOT truncate Job 1 after locking!
+        let (_locked, fresh_state) =
+            open_and_verify_existing_stream(&mut journal, "main", &path, &stale_state_0)?;
+        assert_eq!(fresh_state.committed_bytes, committed_1);
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            committed_1,
+            "stale checkpoint truncated committed Job 1 bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_creation_intent_does_not_truncate_newly_committed_archive() -> Result<()> {
+        let dir = tempdir()?;
+        let mut journal = Journal::create(dir.path(), sample_recording())?;
+        let mkv = minimal_mkv_bytes()?;
+
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        writer.commit_job_from_reader(
+            &mut journal,
+            Cursor::new(mkv),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )?;
+        let committed_0 = writer.committed_bytes();
+        let path = writer.path().to_path_buf();
+        drop(writer);
+
+        // Simulate stale intent view racing with a committed stream on the same file.
+        journal.record_archive_intent("main", "archive.mkv")?;
+        let res = open_or_create_intent_file(&mut journal, "main", "archive.mkv", &path);
+        assert!(
+            res.is_err(),
+            "intent recovery must refuse or re-check when stream is already committed"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            committed_0,
+            "stale intent recovery truncated a committed archive to zero"
+        );
+        Ok(())
+    }
 }

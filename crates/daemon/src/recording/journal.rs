@@ -21,7 +21,8 @@ pub use archive::{
 pub use chat::{ChatUpdate, ChatWriter, ObservedEvent, chat_history};
 pub use playback::{SourceFile, SourceSnapshot, recording_summary, source_snapshot};
 pub use retention::{
-    OwnedRecording, finish_recording, owned_recording, owned_sources, recording_usage,
+    OwnedRecording, archive_files, finish_recording, owned_recording, owned_sources,
+    recording_usage,
 };
 pub use sources::{AudioFragment, SourceFragment};
 

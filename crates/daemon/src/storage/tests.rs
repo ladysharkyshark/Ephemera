@@ -537,3 +537,93 @@ fn retention_retires_journal_owned_archives_and_refuses_foreign_mkvs() {
     let remaining = storage.status().unwrap();
     assert_eq!(remaining.recordings.len(), 2);
 }
+
+#[test]
+fn retention_skips_completed_recording_while_archive_writer_is_open() {
+    use ephemerad::archive::ebml::{self, UNKNOWN_SEGMENT_HEADER, element_bytes, id, uint_element};
+    use ephemerad::archive::{ArchiveConfig, ArchiveWriter, JobSpec};
+    use std::io::Cursor;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let rec_dir = root.join("kick/active-archiver");
+    let broadcast = BroadcastId {
+        platform: "kick".into(),
+        id: "active-archiver".into(),
+    };
+    let mut journal = Journal::create(
+        &rec_dir,
+        Recording {
+            broadcast: broadcast.clone(),
+            platform_start_utc_us: 0,
+            capture_start_utc_us: 1,
+        },
+    )
+    .unwrap();
+    journal.observe_channel("example").unwrap();
+
+    let mut vinfo = uint_element(id::PIXEL_WIDTH, 160).unwrap();
+    vinfo.extend(uint_element(id::PIXEL_HEIGHT, 96).unwrap());
+    let mut entry = uint_element(id::TRACK_NUMBER, 1).unwrap();
+    entry.extend(uint_element(id::TRACK_UID, 1).unwrap());
+    entry.extend(uint_element(id::TRACK_TYPE, 1).unwrap());
+    entry.extend(element_bytes(id::CODEC_ID, b"V_AV1").unwrap());
+    entry.extend(uint_element(id::DEFAULT_DURATION, 40_000_000).unwrap());
+    entry.extend(element_bytes(id::VIDEO, &vinfo).unwrap());
+    let tracks = element_bytes(id::TRACK_ENTRY, &entry).unwrap();
+
+    let ebml_body = element_bytes(id::DOC_TYPE, b"matroska").unwrap();
+    let mut stream = element_bytes(id::EBML, &ebml_body).unwrap();
+    stream.extend_from_slice(&UNKNOWN_SEGMENT_HEADER);
+    stream.extend(ephemerad::archive::cluster::encode_info(1_000_000, None, None, None).unwrap());
+    stream.extend(element_bytes(id::TRACKS, &tracks).unwrap());
+    let mut cbody = uint_element(id::TIMESTAMP, 0).unwrap();
+    for (rel, flags) in [(0i16, 0x80u8), (40i16, 0x00u8)] {
+        let mut b = Vec::new();
+        ebml::push_vint(&mut b, 1).unwrap();
+        b.extend_from_slice(&rel.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(&[0xDE, 0xAD]);
+        cbody.extend(element_bytes(id::SIMPLE_BLOCK, &b).unwrap());
+    }
+    stream.extend(element_bytes(id::CLUSTER, &cbody).unwrap());
+
+    // Commit Job 0 and mark recording completed while keeping ArchiveWriter OPEN (between jobs)!
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default()).unwrap();
+    writer
+        .commit_job_from_reader(
+            &mut journal,
+            Cursor::new(stream),
+            &JobSpec {
+                source_span_us: 0..80_000,
+                source_fragments: vec!["seg-0".into()],
+                allow_gap_before: false,
+            },
+        )
+        .unwrap();
+    finish_recording(&rec_dir, &broadcast, 2).unwrap();
+
+    let storage = archive(
+        root,
+        Policy {
+            completed_target_bytes: 0,
+            retention: Retention::DeleteOldest,
+            ..Policy::default()
+        },
+        || u64::MAX,
+    );
+
+    // While ArchiveWriter holds the stream lock, status must mark it Active and maintain must NOT delete it!
+    let status = storage.status().unwrap();
+    assert_eq!(status.recordings.len(), 1);
+    assert_eq!(status.recordings[0].protection, Some(Protection::Active));
+    storage.maintain().unwrap();
+    assert!(rec_dir.join("archive.mkv").is_file());
+    assert!(rec_dir.join("journal.sqlite3").is_file());
+
+    // Once the ArchiveWriter closes, retention can retire the recording cleanly.
+    drop(writer);
+    drop(journal);
+    storage.maintain().unwrap();
+    assert!(!rec_dir.exists());
+}

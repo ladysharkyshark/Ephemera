@@ -5,7 +5,7 @@
 use std::{fs::File, io, os::unix::fs::MetadataExt, path::Path};
 
 use ephemera_api::storage::{Filesystem, Protection, Retention, StorageStatus, Usage};
-use ephemerad::recording::{BroadcastId, owned_recording, recording_usage};
+use ephemerad::recording::{BroadcastId, archive_files, owned_recording, recording_usage};
 use jiff::Timestamp;
 
 use super::Storage;
@@ -86,19 +86,25 @@ impl Storage {
                 item.expired = completed
                     .zip(cutoff)
                     .is_some_and(|(end, limit)| end <= limit);
-                item.in_use = !File::open(&source).is_ok_and(|f| f.try_lock().is_ok());
-                item.protection =
-                    if active || !File::open(&directory).is_ok_and(|f| f.try_lock().is_ok()) {
-                        Some(Protection::Active)
-                    } else if completed.is_none() {
-                        Some(Protection::Unfinished)
-                    } else if self.policy.pinned.contains(&id) {
-                        Some(Protection::Pinned)
-                    } else if item.in_use {
-                        Some(Protection::InUse)
-                    } else {
-                        None
-                    };
+                item.in_use = !try_probe_unlocked(&source);
+                let archive_busy = archive_files(&directory, &expected)
+                    .ok()
+                    .is_some_and(|names| {
+                        names
+                            .iter()
+                            .any(|name| is_file_locked(&directory.join(name)))
+                    });
+                item.protection = if active || !try_probe_unlocked(&directory) || archive_busy {
+                    Some(Protection::Active)
+                } else if completed.is_none() {
+                    Some(Protection::Unfinished)
+                } else if self.policy.pinned.contains(&id) {
+                    Some(Protection::Pinned)
+                } else if item.in_use {
+                    Some(Protection::InUse)
+                } else {
+                    None
+                };
             }
             if item.in_use {
                 report.in_use_bytes = report.in_use_bytes.saturating_add(item.bytes);
@@ -162,6 +168,40 @@ impl Storage {
     }
 }
 
+/// Explicitly unlock before close so a concurrent `fork()`/`exec()` in another
+/// thread cannot keep a probed or retirement `flock` alive past drop.
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_probe_unlocked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    if file.try_lock().is_ok() {
+        let _ = file.unlock();
+        true
+    } else {
+        false
+    }
+}
+
+fn is_file_locked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    if file.try_lock().is_ok() {
+        let _ = file.unlock();
+        false
+    } else {
+        true
+    }
+}
+
 fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
     let id = &item.broadcast_id;
     let directory = platform.join(id);
@@ -170,11 +210,13 @@ fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
     let failed = Protection::CleanupFailed;
     let writer = File::open(&directory).map_err(|_| foreign)?;
     writer.try_lock().map_err(|_| Protection::Active)?;
+    let writer = HeldLock(writer);
     let readers = File::open(&source).map_err(|_| foreign)?;
     readers.try_lock().map_err(|_| Protection::InUse)?;
+    let readers = HeldLock(readers);
     // Refuse links, nested mounts, staged writes, unknown files and any
     // change of identity since the scan. Never recursively erase a tree.
-    for (path, lease) in [(&directory, &writer), (&source, &readers)] {
+    for (path, lease) in [(&directory, &writer.0), (&source, &readers.0)] {
         let meta = path.symlink_metadata().map_err(|_| foreign)?;
         if !meta.is_dir()
             || meta.dev() != item.device
@@ -197,20 +239,31 @@ fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
     };
     let owned = owned_recording(&directory, &identity, item.completed_utc_us.ok_or(foreign)?)
         .map_err(|_| foreign)?;
-    let mut archive_count = 0;
+    let mut archive_locks: Vec<HeldLock> = Vec::with_capacity(owned.archives.len());
     for entry in directory.read_dir().map_err(|_| foreign)? {
         let entry = entry.map_err(|_| foreign)?;
         let name = entry.file_name();
         if name == "journal.sqlite3" || name == "source" {
             continue;
         }
-        let size = regular(&entry.path()).ok_or(foreign)?.len();
-        if owned.archives.get(name.to_str().ok_or(foreign)?) != Some(&size) {
+        let path = entry.path();
+        let meta = regular(&path).ok_or(foreign)?;
+        let expected_size = *owned
+            .archives
+            .get(name.to_str().ok_or(foreign)?)
+            .ok_or(foreign)?;
+        // Coordinate directly with ArchiveWriter's lifetime MKV lock and hold
+        // every owned archive lock through removal.
+        let file = File::open(&path).map_err(|_| foreign)?;
+        file.try_lock().map_err(|_| Protection::Active)?;
+        let held = HeldLock(file);
+        let fmeta = held.0.metadata().map_err(|_| foreign)?;
+        if fmeta.dev() != item.device || fmeta.ino() != meta.ino() || fmeta.len() != expected_size {
             return Err(foreign);
         }
-        archive_count += 1;
+        archive_locks.push(held);
     }
-    if archive_count != owned.archives.len() {
+    if archive_locks.len() != owned.archives.len() {
         return Err(foreign);
     }
     let mut count = 0;
@@ -242,15 +295,17 @@ fn retire(platform: &Path, item: &Usage) -> Result<(), Protection> {
     .map_err(|_| failed)?;
     parent.sync_all().map_err(|_| failed)?;
     for name in owned.sources.keys() {
-        unlinkat(&readers, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
+        unlinkat(&readers.0, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
     }
-    unlinkat(&writer, "source", AtFlags::REMOVEDIR).map_err(|_| failed)?;
+    unlinkat(&writer.0, "source", AtFlags::REMOVEDIR).map_err(|_| failed)?;
     for name in owned.archives.keys() {
-        unlinkat(&writer, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
+        unlinkat(&writer.0, name.as_str(), AtFlags::empty()).map_err(|_| failed)?;
     }
-    unlinkat(&writer, "journal.sqlite3", AtFlags::empty()).map_err(|_| failed)?;
+    unlinkat(&writer.0, "journal.sqlite3", AtFlags::empty()).map_err(|_| failed)?;
     unlinkat(&parent, retired.as_str(), AtFlags::REMOVEDIR).map_err(|_| failed)?;
-    parent.sync_all().map_err(|_| failed)
+    parent.sync_all().map_err(|_| failed)?;
+    drop(archive_locks);
+    Ok(())
 }
 
 pub(super) fn warning(status: &StorageStatus) -> Option<String> {

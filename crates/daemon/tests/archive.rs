@@ -2684,3 +2684,258 @@ fn companion_video_enforces_independent_start_and_coverage() -> Result<()> {
     verify_mkv_file(&mut File::open(comp_w.path())?)?;
     Ok(())
 }
+
+#[test]
+fn failed_finalize_recovers_before_subsequent_append_and_reopen() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks = video_track_entry(1, Some(40_000_000))?;
+    let job_bytes = build_synthetic_mkv(&tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job_bytes.clone()),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    // Oversized title exceeds 4096-byte reserved front region -> finalize must fail cleanly.
+    assert!(
+        writer
+            .finalize(
+                &mut journal,
+                &FinalizeOptions {
+                    title: Some("T".repeat(5000)),
+                    attachments: Vec::new(),
+                    tags: Vec::new(),
+                },
+            )
+            .is_err()
+    );
+
+    // Committing another job on the same writer and reopening must NOT fail due to stale TailAppended!
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job_bytes),
+        &JobSpec {
+            source_span_us: 80_000..160_000,
+            source_fragments: vec!["seg-1".into()],
+            allow_gap_before: false,
+        },
+    )?;
+    drop(writer);
+
+    let mut reopened = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    // Even if a TailAppended state were somehow pending on disk, appending must be blocked.
+    let cbytes = reopened.committed_bytes();
+    journal.set_archive_header_journal(
+        &ephemerad::recording::ArchiveHeaderJournal {
+            stream: "main".into(),
+            phase: ephemerad::recording::ArchiveHeaderPhase::TailAppended,
+            tail_offset: cbytes,
+            final_bytes: cbytes + 64,
+        },
+        false,
+    )?;
+    let blocked_job = build_synthetic_mkv(&tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+    assert!(
+        reopened
+            .commit_job_from_reader(
+                &mut journal,
+                Cursor::new(blocked_job),
+                &JobSpec {
+                    source_span_us: 160_000..240_000,
+                    source_fragments: vec!["seg-blocked".into()],
+                    allow_gap_before: false,
+                },
+            )
+            .is_err()
+    );
+    drop(reopened);
+
+    // Reopening recovers TailAppended back to Idle so finalize succeeds cleanly.
+    let mut reopened = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    let report = reopened.finalize(&mut journal, &FinalizeOptions::default())?;
+    assert_eq!(fs::metadata(reopened.path())?.len(), report.final_bytes);
+    verify_mkv_file(&mut File::open(reopened.path())?)?;
+    Ok(())
+}
+
+#[test]
+fn retry_finalize_after_failed_large_attachment_leaves_no_stale_tail_bytes() -> Result<()> {
+    let dir = tempdir()?;
+    let rec_dir = dir.path().join("rec");
+    let mut journal = Journal::create(&rec_dir, test_recording())?;
+    let tracks = video_track_entry(1, Some(40_000_000))?;
+    let job_bytes = build_synthetic_mkv(&tracks, 0, &[(1, 0, 0x80), (1, 40, 0x00)])?;
+
+    let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+    writer.commit_job_from_reader(
+        &mut journal,
+        Cursor::new(job_bytes),
+        &JobSpec {
+            source_span_us: 0..80_000,
+            source_fragments: vec!["seg-0".into()],
+            allow_gap_before: false,
+        },
+    )?;
+
+    // First finalize attempt includes a large 8 KiB attachment AND an oversized title that fails.
+    assert!(
+        writer
+            .finalize(
+                &mut journal,
+                &FinalizeOptions {
+                    title: Some("X".repeat(5000)),
+                    attachments: vec![AttachmentSpec {
+                        name: "big.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        description: None,
+                        data: vec![0xAB; 8192],
+                    }],
+                    tags: Vec::new(),
+                },
+            )
+            .is_err()
+    );
+
+    // Also append stale tail bytes past committed_bytes to confirm finalize truncates them too.
+    {
+        let mut stale = OpenOptions::new().append(true).open(writer.path())?;
+        stale.write_all(&[0xCD; 8192])?;
+        stale.sync_all()?;
+    }
+
+    // Retry finalize WITHOUT the large attachment -> file length must equal report.final_bytes exactly!
+    let report = writer.finalize(&mut journal, &FinalizeOptions::default())?;
+    assert_eq!(
+        fs::metadata(writer.path())?.len(),
+        report.final_bytes,
+        "stale tail bytes remained past finalized Segment end"
+    );
+    verify_mkv_file(&mut File::open(writer.path())?)?;
+
+    // Retention ownership check must also agree with the exact on-disk archive size.
+    drop(writer);
+    drop(journal);
+    ephemerad::recording::finish_recording(&rec_dir, &test_recording().broadcast, START_UTC + 10)?;
+    let owned = ephemerad::recording::owned_recording(
+        &rec_dir,
+        &test_recording().broadcast,
+        START_UTC + 10,
+    )?;
+    assert_eq!(owned.archives["archive.mkv"], report.final_bytes);
+    Ok(())
+}
+
+#[test]
+fn multi_video_initial_layout_validates_every_video_track() -> Result<()> {
+    let dir = tempdir()?;
+    let mut tracks_2v = video_track_entry(1, Some(40_000_000))?;
+    tracks_2v.extend(video_track_entry(2, Some(40_000_000))?);
+    let spec = JobSpec {
+        source_span_us: 0..160_000, // 4 frames @ 40 ms
+        source_fragments: vec!["multi-v".into()],
+        allow_gap_before: false,
+    };
+
+    // 1. Complete primary video track #1 + ZERO frames on secondary video track #2 -> must fail!
+    {
+        let rec_dir = dir.path().join("missing-v2");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let stream = build_synthetic_mkv(
+            &tracks_2v,
+            0,
+            &[(1, 0, 0x80), (1, 40, 0x00), (1, 80, 0x00), (1, 120, 0x00)],
+        )?;
+        assert!(
+            writer
+                .commit_job_from_reader(&mut journal, Cursor::new(stream), &spec)
+                .is_err(),
+            "secondary video track with zero frames must be rejected"
+        );
+    }
+
+    // 2. Complete primary track #1 + secondary track #2 starting with a dependent frame -> must fail!
+    {
+        let rec_dir = dir.path().join("dependent-v2");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let stream = build_synthetic_mkv(
+            &tracks_2v,
+            0,
+            &[
+                (1, 0, 0x80),
+                (2, 0, 0x00), // non-keyframe start!
+                (1, 40, 0x00),
+                (2, 40, 0x00),
+                (1, 80, 0x00),
+                (2, 80, 0x00),
+                (1, 120, 0x00),
+                (2, 120, 0x00),
+            ],
+        )?;
+        let err = writer
+            .commit_job_from_reader(&mut journal, Cursor::new(stream), &spec)
+            .expect_err("secondary video track starting with dependent frame must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::NotIndependentStart(_))
+        ));
+    }
+
+    // 3. Complete primary track #1 + secondary track #2 missing interior frames -> must fail!
+    {
+        let rec_dir = dir.path().join("short-v2");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let stream = build_synthetic_mkv(
+            &tracks_2v,
+            0,
+            &[
+                (1, 0, 0x80),
+                (2, 0, 0x80),
+                (1, 40, 0x00),
+                (1, 80, 0x00),
+                (1, 120, 0x00),
+            ],
+        )?;
+        let err = writer
+            .commit_job_from_reader(&mut journal, Cursor::new(stream), &spec)
+            .expect_err("secondary video track with incomplete coverage must be rejected");
+        assert!(matches!(
+            err.downcast_ref::<ArchiveError>(),
+            Some(ArchiveError::IncompleteCoverage(_))
+        ));
+    }
+
+    // 4. Both video tracks have independent keyframe starts and complete 4-frame coverage -> succeeds!
+    {
+        let rec_dir = dir.path().join("valid-2v");
+        let mut journal = Journal::create(&rec_dir, test_recording())?;
+        let mut writer = ArchiveWriter::open(&mut journal, ArchiveConfig::default())?;
+        let stream = build_synthetic_mkv(
+            &tracks_2v,
+            0,
+            &[
+                (1, 0, 0x80),
+                (2, 0, 0x80),
+                (1, 40, 0x00),
+                (2, 40, 0x00),
+                (1, 80, 0x00),
+                (2, 80, 0x00),
+                (1, 120, 0x00),
+                (2, 120, 0x00),
+            ],
+        )?;
+        let out = writer.commit_job_from_reader(&mut journal, Cursor::new(stream), &spec)?;
+        assert_eq!(out.cluster_count, 1);
+    }
+    Ok(())
+}

@@ -86,6 +86,32 @@ pub fn recording_usage(directory: &Path, expected: &BroadcastId) -> Result<(Opti
     Ok((completed, bytes))
 }
 
+/// List archive filenames registered in `archive_streams` or `archive_intents`
+/// without migrating older journals. Used by retention to detect active writers.
+pub fn archive_files(directory: &Path, expected: &BroadcastId) -> Result<Vec<String>> {
+    let mut db = reader(directory)?;
+    let tx = db.transaction()?;
+    let version = journal_version(&tx)?;
+    Journal::read_recording(&tx, expected)?;
+    if version < 6 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT file_name FROM archive_streams
+         UNION
+         SELECT file_name FROM archive_intents",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut names = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name = row.get::<_, String>(0)?;
+        if validate_archive_file_name(&name).is_ok() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 /// Before retiring a whole recording, verify the decision still applies and
 /// obtain the exact source and archive filenames and sizes owned by this
 /// journal. Accepts compatible v5 and v6 schemas without migrating on disk.
