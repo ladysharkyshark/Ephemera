@@ -29,6 +29,12 @@ recording = "/recordings/kick/fixture"
 item = "/subscriptions/kick/example"
 ff = ["ffmpeg", "-nostdin", "-v", "error"]
 initial, total = 8, 14
+segment_seconds = 1
+catch_up = os.getenv("EPHEMERA_DVR_CATCH_UP") == "1"
+if catch_up:
+    # Two-second single-codec segments matching Kick live capture for #43.
+    # Stay under 1024 frames (40.96 s at 25 fps) so 10-bit frame IDs stay unique.
+    segment_seconds, initial, total = 2, 10, 20
 hd = os.getenv("EPHEMERA_DVR_HD") == "1"
 fps = 60 if hd else 25
 width, height = (1920, 1080) if hd else (320, 160)
@@ -44,8 +50,9 @@ def report(*args):
 
 def generate(root):
     # Ten luma blocks encode a frame ID independent of compression noise.
+    total_seconds = total * segment_seconds
     frames = bytearray()
-    for i in range(total * fps):
+    for i in range(total_seconds * fps):
         row = b"".join(bytes([224 if i >> bit & 1 else 32]) * 32 for bit in range(10))
         frames.extend(row * 160 + bytes([128]) * (320 * 80))
     subprocess.run(
@@ -64,11 +71,11 @@ def generate(root):
             "-f",
             "lavfi",
             "-i",
-            f"sine=f=440:r=48000:d={total}",
+            f"sine=f=440:r=48000:d={total_seconds}",
             "-f",
             "lavfi",
             "-i",
-            f"sine=f=880:r=48000:d={total}",
+            f"sine=f=880:r=48000:d={total_seconds}",
             "-map",
             "0:v",
             "-map",
@@ -88,7 +95,7 @@ def generate(root):
             "-threads",
             "2",
             "-g",
-            str(fps),
+            str(fps * segment_seconds),
             "-sc_threshold",
             "0",
             "-bf",
@@ -98,7 +105,7 @@ def generate(root):
             "-f",
             "segment",
             "-segment_time",
-            "1",
+            str(segment_seconds),
             "-segment_format",
             "mpegts",
             str(root / "%d.ts"),
@@ -106,6 +113,8 @@ def generate(root):
         input=frames,
         check=True,
     )
+    if catch_up:
+        return [(root / f"{i}.ts").read_bytes() for i in range(total)], []
     # The commentary rendition has a separate sequence space, clock and
     # segment cadence. Its first packet leads the video by 100 ms.
     subprocess.run(
@@ -143,7 +152,7 @@ def available():
     return (
         initial
         if growth is None
-        else min(total, initial + int(time.monotonic() - growth))
+        else min(total, initial + int((time.monotonic() - growth) // segment_seconds))
     )
 
 
@@ -164,12 +173,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status = 204 if count == total else 200
             body = b""
         elif name == "master.m3u8":
+            extra_audio = (
+                ""
+                if catch_up
+                else '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="French",LANGUAGE="fr",DEFAULT=NO\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Commentary",LANGUAGE="es",DEFAULT=NO,URI="sound.m3u8?private"\n'
+            )
             body = (
                 "#EXTM3U\n"
                 '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="main",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES\n'
-                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="French",LANGUAGE="fr",DEFAULT=NO\n'
-                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Commentary",LANGUAGE="es",DEFAULT=NO,URI="sound.m3u8?private"\n'
-                f'#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION={width}x{height},FRAME-RATE={fps},AUDIO="sound"\nvideo.m3u8?private\n'
+                + extra_audio
+                + f'#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION={width}x{height},FRAME-RATE={fps},AUDIO="sound"\nvideo.m3u8?private\n'
             ).encode()
         elif name == "sound.m3u8":
             body = (
@@ -189,10 +203,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             def reference(i):
                 gap = "#EXT-X-GAP\n" if backfilling and 4 <= i < 7 else ""
-                return f"#EXTINF:1.0,\n{gap}{i}.ts?private\n"
+                return f"#EXTINF:{segment_seconds}.0,\n{gap}{i}.ts?private\n"
 
             body = (
-                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:100\n"
+                f"#EXTM3U\n#EXT-X-TARGETDURATION:{segment_seconds}\n#EXT-X-MEDIA-SEQUENCE:100\n"
                 "#EXT-X-PROGRAM-DATE-TIME:2027-01-01T00:00:30Z\n"
                 + "".join(reference(i) for i in range(count))
                 + ("#EXT-X-ENDLIST\n" if count == total else "")
@@ -566,7 +580,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
                 # Leave a long enough runway to distinguish normal and
                 # accelerated playback before the live edge takes over.
-                initial, backfilling = 12, False
+                backfilling = False
+                if not catch_up:
+                    initial = 12
                 desktop.run(binary, base, api, start_growth, fps)
             else:
                 run()

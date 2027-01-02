@@ -106,12 +106,12 @@ impl Position {
         session.windows.last().unwrap().playback_us.end - self.playback_us
     }
 
-    /// Allow for a full incoming segment before leaving live mode. Without
-    /// hysteresis, the player repeatedly flushes as each new segment lands.
+    /// Allow for a burst of incoming segments before leaving live mode. Without
+    /// hysteresis, the player repeatedly flushes as new segments land.
     pub fn near_live(&self, session: &PlaybackSession, at_edge: bool) -> bool {
         session.detail.recording.growing
             && self.window + 1 == session.windows.len()
-            && self.behind(session) <= if at_edge { 8 * SECOND } else { 4 * SECOND }
+            && self.behind(session) <= if at_edge { 10 * SECOND } else { 4 * SECOND }
     }
 }
 
@@ -229,6 +229,8 @@ pub(crate) mod tests {
         assert!(p.near_live(&s, true));
         assert!(!p.near_live(&s, false)); // explicit rewind
         p.sample(&s, Duration::from_secs(16));
+        assert!(p.near_live(&s, true));
+        p.sample(&s, Duration::from_secs(14));
         assert!(!p.near_live(&s, true));
         p.sample(&s, Duration::from_secs(21));
         assert!(p.near_live(&s, false));

@@ -267,17 +267,19 @@ impl Presentation {
         }
         self.summary = snapshot.summary;
         // A new live window has its own wall-clock origin. Keep it fixed
-        // through refreshes, even when acquisition temporarily stalls.
+        // through stalls, but never let it lag behind committed media when
+        // upstream delivers fragments in a burst.
         let latest = self.windows().next_back();
-        if let Some(periods) = latest
-            && periods[0].index >= previous_len
-        {
+        if let Some(periods) = latest {
             let duration =
                 periods.last().unwrap().range.playback_us.end - periods[0].range.playback_us.start;
-            self.available_from = Timestamp::from_microsecond(
+            let floor = Timestamp::from_microsecond(
                 Timestamp::now().as_microsecond().saturating_sub(duration),
             )
             .unwrap_or(Timestamp::MIN);
+            if periods[0].index >= previous_len || floor < self.available_from {
+                self.available_from = floor;
+            }
         }
         // A separate playlist can have unrelated boundaries and sequence
         // numbers. Include packets overlapping either boundary of the Period.
@@ -398,10 +400,11 @@ impl Presentation {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" "#,
         );
-        if self.summary.growing && last.index + 1 == self.periods.len() {
+        let dynamic = self.summary.growing && last.index + 1 == self.periods.len();
+        if dynamic {
             let now = Timestamp::now();
             let depth = (now.as_microsecond() - self.available_from.as_microsecond()).max(duration);
-            let delay = seconds(duration.min(3_000_000));
+            let delay = seconds(duration.min(1_000_000));
             let depth = seconds(depth.saturating_add(60_000_000));
             writeln!(
                 out,
@@ -421,14 +424,22 @@ minimumUpdatePeriod="PT0.5S" suggestedPresentationDelay="{delay}" timeShiftBuffe
         for period in periods {
             let p = period.index;
             let time = &period.range.playback_us;
-            // Explicitly bound the growing tail to committed segments.
-            writeln!(
-                out,
-                r#"<Period id="{p}" start="{}" duration="{}">"#,
-                seconds(time.start - origin),
-                seconds(time.end - time.start)
-            )
-            .unwrap();
+            if dynamic && period.index == last.index {
+                writeln!(
+                    out,
+                    r#"<Period id="{p}" start="{}">"#,
+                    seconds(time.start - origin)
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    r#"<Period id="{p}" start="{}" duration="{}">"#,
+                    seconds(time.start - origin),
+                    seconds(time.end - time.start)
+                )
+                .unwrap();
+            }
             for (i, track) in period.tracks.iter().enumerate() {
                 if track.supported() {
                     track.write(&mut out, p, i, &period.range.broadcast_us);

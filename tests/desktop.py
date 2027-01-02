@@ -42,6 +42,7 @@ def stop(process):
 
 def run(binary, base, api, start_growth, fps):
     long_pause = os.getenv("EPHEMERA_DVR_LONG_PAUSE") == "1"
+    catch_up = os.getenv("EPHEMERA_DVR_CATCH_UP") == "1"
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as children:
         root = Path(tmp)
         log = children.enter_context((root / "desktop.log").open("wb"))
@@ -60,7 +61,8 @@ def run(binary, base, api, start_growth, fps):
             VK_LOADER_DRIVERS_SELECT="*lvp*",
             LIBVA_DRIVER_NAME="none",
             GST_REGISTRY=str(root / "registry.bin"),
-            GST_DEBUG="scaletempo:5" + (",souphttpsrc:5" if long_pause else ""),
+            GST_DEBUG="scaletempo:5"
+            + (",souphttpsrc:5" if long_pause or catch_up else ""),
             GST_DEBUG_NO_COLOR="1",
             GST_PLUGIN_FEATURE_RANK="pulsesink:NONE,pipewiresink:NONE,alsasink:NONE,openalsink:NONE,jackaudiosink:NONE,osssink:NONE,oss4sink:NONE",
         )
@@ -234,12 +236,37 @@ def run(binary, base, api, start_growth, fps):
             wait(
                 lambda: (
                     api("/subscriptions")
-                    and (api(ITEM).get("capture") or {}).get("video_fragments") == 12
+                    and (api(ITEM).get("capture") or {}).get("video_fragments")
+                    == (10 if catch_up else 12)
                 ),
-                "12 recorded seconds",
+                "initial recorded fragments",
             )
             click(290, 36)
             button("recordings", 1096, 290)
+            if catch_up:
+                # Regression for #43: join live on a growing 2 s single-codec
+                # source, select 1.5x, rewind, catch up across live arrivals,
+                # return to 1x within 4 s of live without premature Ended.
+                click(1045, 304)
+                wait(lambda: 15 * fps <= frame() < 20 * fps, "live edge")
+                start_growth()
+                click(1062, 725)
+                wait(lambda: color("speed", 1111, 540) > 40, "speed menu")
+                click(970, 581)
+                wait(lambda: progress().get("preferred") == 1.5, "speed preset")
+                key("Escape")
+                key("Left")
+                wait(lambda: 6 * fps <= frame() < 12 * fps, "rewind")
+                rate(12, 26, 1.5)
+                rate(33.5, 37.5, 1.0)
+                assert progress()["preferred"] == 1.5
+                expect_chat("catch-up-chat", "Neptune", "deleted", "Orchid", "Juniper")
+                logtext = (root / "desktop.log").read_text(errors="replace")
+                sessions = set(re.findall(r"/playback/([a-fA-F0-9-]+)/manifest", logtext))
+                assert len(sessions) == 1, f"reopened session during catch-up: {sessions}"
+                assert b"1.500 scale" in logtext.encode(), "scaletempo missed 1.5x"
+                close()
+                return
             click(914, 120)
             # Expansion moves the primary play button below the storage panel.
             button("storage", 1096, 486)
